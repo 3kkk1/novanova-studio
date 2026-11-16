@@ -37,6 +37,11 @@ jobs:
       server: ${{ steps.filter.outputs.server == 'true' || steps.manual.outputs.server == 'true' }}
       web: ${{ steps.filter.outputs.web == 'true' || steps.manual.outputs.web == 'true' }}
     steps:
+      - name: Checkout history for path detection
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Detect changed paths
         id: filter
         if: github.event_name == 'push'
