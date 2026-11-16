@@ -7,34 +7,64 @@ on:
         description: Image tag (also used as NEXT_PUBLIC_APP_VERSION)
         required: true
         default: latest
+        type: string
   push:
     branches: [master]
     paths:
       - .github/workflows/docker-build.yml
-      - server/Dockerfile
-      - server/pom.xml
-      - server/src/**
-      - server/config/prompts/**
-      - web/Dockerfile
-      - web/package.json
-      - web/pnpm-lock.yaml
-      - web/src/**
+      - server/**
+      - web/**
       - docs/**
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: publish-images-\${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  TAG: ${{ inputs.tag || 'latest' }}
-  SERVER_IMAGE: ghcr.io/${{ github.repository_owner }}/novanovastudio-server
-  WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/novanovastudio-web
+  TAG: \${{ inputs.tag || 'latest' }}
+  SERVER_IMAGE: ghcr.io/\${{ github.repository_owner }}/novanovastudio-server
+  WEB_IMAGE: ghcr.io/\${{ github.repository_owner }}/novanovastudio-web
 
 jobs:
-  build:
-    name: Build ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+  changes:
+    name: Detect changed components
+    runs-on: ubuntu-24.04
+    outputs:
+      server: \${{ steps.filter.outputs.server == 'true' || steps.manual.outputs.server == 'true' }}
+      web: \${{ steps.filter.outputs.web == 'true' || steps.manual.outputs.web == 'true' }}
+    steps:
+      - name: Detect changed paths
+        id: filter
+        if: github.event_name == 'push'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            server:
+              - 'server/**'
+              - '!server/config/prompts/**'
+              - '.github/workflows/docker-build.yml'
+            web:
+              - 'web/**'
+              - 'docs/**'
+              - '.github/workflows/docker-build.yml'
+
+      - name: Build both images for manual runs
+        id: manual
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          echo "server=true" >> "$GITHUB_OUTPUT"
+          echo "web=true" >> "$GITHUB_OUTPUT"
+
+  build_server:
+    name: Build Server (\${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: \${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -56,37 +86,84 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: \${{ github.actor }}
+          password: \${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build server (${{ matrix.platform }})
-        run: |
-          docker buildx build \
-            --platform "${{ matrix.platform }}" \
-            --file "$GITHUB_WORKSPACE/server/Dockerfile" \
-            --provenance=false --sbom=false \
-            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --tag "$SERVER_IMAGE:$TAG-${{ matrix.arch }}" \
-            --push "$GITHUB_WORKSPACE/server"
+      - name: Build and push Server
+        uses: docker/build-push-action@v6
+        with:
+          context: ./server
+          file: ./server/Dockerfile
+          platforms: \${{ matrix.platform }}
+          push: true
+          provenance: false
+          sbom: false
+          tags: \${{ env.SERVER_IMAGE }}:\${{ env.TAG }}-\${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/\${{ github.repository }}
+          cache-from: type=gha,scope=server-\${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=server-\${{ matrix.arch }}
 
-      - name: Build web (${{ matrix.platform }})
-        run: |
-          docker buildx build \
-            --platform "${{ matrix.platform }}" \
-            --file "$GITHUB_WORKSPACE/web/Dockerfile" \
-            --provenance=false --sbom=false \
-            --build-arg "NEXT_PUBLIC_SERVER_URL=" \
-            --build-arg "NEXT_PUBLIC_APP_VERSION=$TAG" \
-            --build-arg "NEXT_PUBLIC_CREDIT_STORE_URL=" \
-            --build-arg "NEXT_PUBLIC_ICP_RECORD_NUMBER=" \
-            --build-arg "NEXT_PUBLIC_GITHUB_URL=" \
-            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --tag "$WEB_IMAGE:$TAG-${{ matrix.arch }}" \
-            --push "$GITHUB_WORKSPACE"
+  build_web:
+    name: Build Web (\${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: \${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: \${{ github.actor }}
+          password: \${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./web/Dockerfile
+          platforms: \${{ matrix.platform }}
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            NEXT_PUBLIC_SERVER_URL=
+            NEXT_PUBLIC_APP_VERSION=\${{ env.TAG }}
+            NEXT_PUBLIC_CREDIT_STORE_URL=
+            NEXT_PUBLIC_ICP_RECORD_NUMBER=
+            NEXT_PUBLIC_GITHUB_URL=
+          tags: \${{ env.WEB_IMAGE }}:\${{ env.TAG }}-\${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/\${{ github.repository }}
+          cache-from: type=gha,scope=web-\${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=web-\${{ matrix.arch }}
 
   merge:
-    name: Create multi-arch manifest
-    needs: build
+    name: Publish multi-arch manifest
+    needs: [changes, build_server, build_web]
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      (needs.build_server.result == 'success' || needs.build_server.result == 'skipped') &&
+      (needs.build_web.result == 'success' || needs.build_web.result == 'skipped') &&
+      (needs.changes.outputs.server == 'true' || needs.changes.outputs.web == 'true')
     runs-on: ubuntu-24.04
     steps:
       - name: Set up Buildx
@@ -96,57 +173,70 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: \${{ github.actor }}
+          password: \${{ secrets.GITHUB_TOKEN }}
 
-      - name: Merge amd64 + arm64 into one tag
+      - name: Create and verify changed manifests
+        env:
+          BUILD_SERVER: \${{ needs.changes.outputs.server }}
+          BUILD_WEB: \${{ needs.changes.outputs.web }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create \
-            --tag "$SERVER_IMAGE:$TAG" \
-            "$SERVER_IMAGE:$TAG-amd64" \
-            "$SERVER_IMAGE:$TAG-arm64"
-          docker buildx imagetools create \
-            --tag "$WEB_IMAGE:$TAG" \
-            "$WEB_IMAGE:$TAG-amd64" \
-            "$WEB_IMAGE:$TAG-arm64"
 
-      - name: Verify both architectures are present
-        run: |
-          set -euo pipefail
-          for image in "$SERVER_IMAGE:$TAG" "$WEB_IMAGE:$TAG"; do
+          verify_image() {
+            local image="$1"
             echo "=== $image ==="
             docker buildx imagetools inspect "$image"
-            raw=$(docker buildx imagetools inspect --raw "$image")
+            local raw
+            raw="$(docker buildx imagetools inspect --raw "$image")"
             echo "$raw" | grep -Eq '"architecture"[[:space:]]*:[[:space:]]*"amd64"' \
               || { echo "::error::linux/amd64 missing from $image"; exit 1; }
             echo "$raw" | grep -Eq '"architecture"[[:space:]]*:[[:space:]]*"arm64"' \
               || { echo "::error::linux/arm64 missing from $image"; exit 1; }
-          done
+          }
 
-      - name: Make packages public so servers can pull anonymously
+          if [[ "$BUILD_SERVER" == "true" ]]; then
+            docker buildx imagetools create \
+              --tag "$SERVER_IMAGE:$TAG" \
+              "$SERVER_IMAGE:$TAG-amd64" \
+              "$SERVER_IMAGE:$TAG-arm64"
+            verify_image "$SERVER_IMAGE:$TAG"
+          fi
+
+          if [[ "$BUILD_WEB" == "true" ]]; then
+            docker buildx imagetools create \
+              --tag "$WEB_IMAGE:$TAG" \
+              "$WEB_IMAGE:$TAG-amd64" \
+              "$WEB_IMAGE:$TAG-arm64"
+            verify_image "$WEB_IMAGE:$TAG"
+          fi
+
+      - name: Make updated packages public
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          BUILD_SERVER: \${{ needs.changes.outputs.server }}
+          BUILD_WEB: \${{ needs.changes.outputs.web }}
         run: |
-          for pkg in novanovastudio-server novanovastudio-web; do
-            if gh api --method PATCH -f visibility=public "/user/packages/container/$pkg" >/dev/null 2>&1; then
-              echo "$pkg is public"
-            else
-              echo "::warning::Set $pkg to Public manually (link below), or run docker login ghcr.io on the server"
-            fi
-          done
+          set -euo pipefail
+          if [[ "$BUILD_SERVER" == "true" ]]; then
+            gh api --method PATCH -f visibility=public "/user/packages/container/novanovastudio-server" >/dev/null 2>&1 || echo "::warning::Could not update Server package visibility."
+          fi
+          if [[ "$BUILD_WEB" == "true" ]]; then
+            gh api --method PATCH -f visibility=public "/user/packages/container/novanovastudio-web" >/dev/null 2>&1 || echo "::warning::Could not update Web package visibility."
+          fi
 
       - name: Summary
+        env:
+          BUILD_SERVER: \${{ needs.changes.outputs.server }}
+          BUILD_WEB: \${{ needs.changes.outputs.web }}
         run: |
           {
             echo "### Multi-arch images ready"
             echo ""
-            echo "- \`$SERVER_IMAGE:$TAG\`"
-            echo "- \`$WEB_IMAGE:$TAG\`"
-            echo ""
-            echo "Both tags contain linux/amd64 + linux/arm64."
-            echo ""
-            echo "If \`docker pull\` is denied, change package visibility to Public:"
-            echo "https://github.com/users/${{ github.repository_owner }}/packages/container/novanovastudio-server/settings"
-            echo "https://github.com/users/${{ github.repository_owner }}/packages/container/novanovastudio-web/settings"
+            if [[ "$BUILD_SERVER" == "true" ]]; then
+              echo "- \`$SERVER_IMAGE:$TAG\` (linux/amd64 + linux/arm64)"
+            fi
+            if [[ "$BUILD_WEB" == "true" ]]; then
+              echo "- \`$WEB_IMAGE:$TAG\` (linux/amd64 + linux/arm64)"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
