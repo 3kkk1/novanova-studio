@@ -357,7 +357,13 @@ public final class ScriptDtos {
             @NotBlank @Size(max = 64) String projectId, @Min(0) long expectedRevision,
             @NotBlank @Size(max = 40) String actionType, @NotBlank @Size(max = 32) String targetType,
             @Size(max = 64) String targetId, @Size(max = 12000) String instruction,
-            @NotBlank @Size(max = 256) String model) {
+            @NotBlank @Size(max = 256) String model,
+            @Min(value = 30, message = "单集时长不能少于30秒") @Max(value = 600, message = "单集时长不能超过600秒")
+            Integer episodeDurationSeconds) {
+        public GenerateDraftRequest(String projectId, long expectedRevision, String actionType, String targetType,
+                                    String targetId, String instruction, String model) {
+            this(projectId, expectedRevision, actionType, targetType, targetId, instruction, model, null);
+        }
     }
 
     /** Agent返回的通用结构化草稿。 */
@@ -434,5 +440,55 @@ public final class ScriptDtos {
 
     /** 漫剧生产准备度。 */
     public record ProductionReadiness(String projectId, boolean ready, List<ReadinessItem> items) {
+    }
+
+    /** 剧本对话助手请求。 */
+    public record AgentChatRequest(
+            @NotBlank @Size(max = 64) String projectId,
+            @Size(max = 32) String section,
+            @Size(max = 64) String selectedEpisodeId,
+            @Size(max = 32) String targetType,
+            @Size(max = 64) String targetId,
+            @Size(max = 200) String targetLabel,
+            @NotBlank @Size(max = 8000) String message,
+            @Size(max = 256) String model) {
+    }
+
+    /** 剧本对话助手推荐的可执行草稿动作。 */
+    public record AgentActionRecommendation(
+            String actionType,
+            String label,
+            String description,
+            String instruction,
+            String targetType,
+            String targetId,
+            String targetLabel,
+            Integer episodeDurationSeconds) {
+    }
+
+    /** 剧本对话助手生成的待确认写入提案（经用户确认后写入对应板块，已有内容时需二次确认覆盖）。 */
+    public record AgentProposedWrite(
+            String id,
+            String targetSection,
+            String title,
+            String summary,
+            boolean hasExistingContent,
+            List<String> overwrittenFields,
+            JSONObject payload) {
+    }
+
+    /** 剧本对话助手单轮响应。 */
+    public record AgentChatResponse(
+            String sessionId,
+            String messageId,
+            String reply,
+            List<AgentActionRecommendation> recommendations,
+            List<AgentProposedWrite> proposedWrites) {
+    }
+
+    /** 剧本对话助手历史会话响应。 */
+    public record AgentHistoryResponse(
+            String sessionId,
+            List<com.novanovastudio.agent.dto.AgentSessionHistoryMessage> messages) {
     }
 }

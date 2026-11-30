@@ -41,6 +41,14 @@ public class ComicDramaRepository {
     public record ShotGenerationSource(String scriptContent, String visualStyle, long scriptRevision) {
     }
 
+    /** 按场次拆分镜头所需的结构化场次正文、所属分集目标时长与项目视觉风格。 */
+    public record SceneGenerationSource(String episodeId, int episodeNumber, int episodeDurationSeconds,
+                                        String sceneId, int sceneNumber, String sceneTitle, String locationName,
+                                        String interiorExterior, String timeDescription, String bodyContent,
+                                        String spokenContent, String actionContent, String visualStyle,
+                                        int projectEpisodeDurationSeconds, long scriptRevision) {
+    }
+
     /**
      * 分页查询当前用户的漫剧项目。
      *
@@ -411,6 +419,74 @@ public class ComicDramaRepository {
                 value(row, "script_revision", Long.class, 0L))).one();
     }
 
+    /**
+     * 查询镜头拆分范围内的结构化场次列表及所属分集目标时长。
+     * <p>
+     * 当指定具体场次时，同时加载同集全部场次，供业务层按场次体量占比分摊单集目标时长。
+     *
+     * @param projectId 漫剧项目标识
+     * @param episodeId 可选分集标识
+     * @param sceneId 可选场次标识
+     * @return 按分集与场次顺序排列的结构化场次源数据
+     */
+    public Flux<SceneGenerationSource> listShotGenerationScenes(String projectId, String episodeId, String sceneId) {
+        DatabaseClient.GenericExecuteSpec spec = databaseClient.sql("""
+                SELECT e.id AS episode_id,
+                       e.episode_number,
+                       e.target_duration_seconds AS episode_duration_seconds,
+                       sc.id AS scene_id,
+                       sc.scene_number,
+                       sc.title AS scene_title,
+                       COALESCE(loc.name, '') AS location_name,
+                       sc.interior_exterior,
+                       sc.time_description,
+                       COALESCE(string_agg(CASE WHEN b.block_type='dialogue' THEN COALESCE(ch.name || '：','') || b.content
+                            ELSE b.content END, E'\n' ORDER BY b.sort_order), '') AS body_content,
+                       COALESCE(string_agg(CASE WHEN b.block_type IN ('dialogue','narration')
+                            THEN b.content END, E'\n' ORDER BY b.sort_order), '') AS spoken_content,
+                       COALESCE(string_agg(CASE WHEN b.block_type NOT IN ('dialogue','narration')
+                            THEN b.content END, E'\n' ORDER BY b.sort_order), '') AS action_content,
+                       st.visual_style,
+                       st.episode_duration_seconds AS project_episode_duration_seconds,
+                       p.revision AS script_revision
+                FROM comic_drama_project_settings st
+                JOIN script_projects p ON p.id=st.script_project_id AND p.status=1
+                JOIN script_episodes e ON e.project_id=p.id
+                JOIN script_scenes sc ON sc.episode_id=e.id
+                LEFT JOIN script_locations loc ON loc.id=sc.location_id
+                LEFT JOIN script_blocks b ON b.scene_id=sc.id
+                LEFT JOIN script_characters ch ON ch.id=b.character_id
+                WHERE st.script_project_id=:projectId
+                  AND (:episodeId IS NULL OR e.id=:episodeId)
+                  AND (:sceneId IS NULL OR e.id=(
+                      SELECT s2.episode_id FROM script_scenes s2
+                      JOIN script_episodes e2 ON e2.id=s2.episode_id
+                      WHERE e2.project_id=:projectId AND s2.id=:sceneId))
+                GROUP BY e.id, e.episode_number, e.sort_order, e.target_duration_seconds,
+                         sc.id, sc.scene_number, sc.sort_order, sc.title, loc.name, sc.interior_exterior, sc.time_description,
+                         st.visual_style, st.episode_duration_seconds, p.revision
+                ORDER BY e.sort_order, sc.sort_order
+                """).bind("projectId", projectId);
+        spec = bindNullable(spec, "episodeId", episodeId, String.class);
+        spec = bindNullable(spec, "sceneId", sceneId, String.class);
+        return spec.map((row, metadata) -> new SceneGenerationSource(
+                row.get("episode_id", String.class),
+                value(row, "episode_number", Integer.class, 1),
+                value(row, "episode_duration_seconds", Integer.class, 0),
+                row.get("scene_id", String.class),
+                value(row, "scene_number", Integer.class, 1),
+                text(row.get("scene_title", String.class)),
+                text(row.get("location_name", String.class)),
+                text(row.get("interior_exterior", String.class)),
+                text(row.get("time_description", String.class)),
+                text(row.get("body_content", String.class)),
+                text(row.get("spoken_content", String.class)),
+                text(row.get("action_content", String.class)),
+                text(row.get("visual_style", String.class)),
+                value(row, "project_episode_duration_seconds", Integer.class, 0),
+                value(row, "script_revision", Long.class, 0L))).all();
+    }
+
     /** 查询来源场次所属分集，避免正式镜头丢失分集关联。 */
     public Mono<String> getSceneEpisodeId(String projectId, String sceneId) {
         return databaseClient.sql("""
@@ -435,8 +511,12 @@ public class ComicDramaRepository {
                         row.get("appearance_description", String.class))).all();
     }
 
-    /** 保存待确认镜头草稿。 */
+    /** 保存待确认镜头草稿，并将同项目此前未处理的待确认草稿自动标记为已放弃。 */
     public Mono<Void> createShotDraft(Long userId, ComicDramaDtos.ShotDraft draft) {
+        Mono<Long> discardPrevious = databaseClient.sql("""
+                UPDATE comic_drama_shot_drafts SET status='discarded'
+                WHERE script_project_id=:projectId AND user_id=:userId AND status='pending'
+                """).bind("projectId", draft.projectId()).bind("userId", userId).fetch().rowsUpdated();
         DatabaseClient.GenericExecuteSpec spec = databaseClient.sql("""
                 INSERT INTO comic_drama_shot_drafts(id,script_project_id,user_id,scope_type,scope_id,
                     base_project_revision,base_script_revision,instruction,model,draft_data,charged_credits)
@@ -445,10 +525,12 @@ public class ComicDramaRepository {
                 """).bind("id", draft.id()).bind("projectId", draft.projectId()).bind("userId", userId)
                 .bind("scopeType", draft.scopeType());
         spec = bindNullable(spec, "scopeId", draft.scopeId(), String.class);
-        return spec.bind("baseRevision", draft.baseProjectRevision()).bind("baseScriptRevision", draft.baseScriptRevision())
+        Mono<Long> insertCurrent = spec.bind("baseRevision", draft.baseProjectRevision())
+                .bind("baseScriptRevision", draft.baseScriptRevision())
                 .bind("instruction", text(draft.instruction()))
                 .bind("model", draft.model()).bind("draftData", json(draft.draftData()))
-                .bind("chargedCredits", draft.chargedCredits()).fetch().rowsUpdated().then();
+                .bind("chargedCredits", draft.chargedCredits()).fetch().rowsUpdated();
+        return discardPrevious.then(insertCurrent).then();
     }
 
     /** 查询当前用户待确认镜头草稿。 */
@@ -466,14 +548,18 @@ public class ComicDramaRepository {
                 .bind("projectId", projectId).map((row, metadata) -> mapShotDraft(row)).all();
     }
 
-    /** 标记镜头草稿已确认。 */
+    /** 标记镜头草稿已确认，并清理同项目其他遗留的待确认草稿。 */
     public Mono<Long> confirmShotDraft(String projectId, String draftId) {
         return databaseClient.sql("""
                 UPDATE comic_drama_shot_drafts SET status='confirmed', confirmed_at=CURRENT_TIMESTAMP
                 WHERE script_project_id=:projectId AND id=:draftId AND status='pending'
                   AND base_project_revision=(SELECT revision FROM comic_drama_projects WHERE script_project_id=:projectId)
                   AND base_script_revision=(SELECT revision FROM script_projects WHERE id=:projectId AND status=1)
-                """).bind("projectId", projectId).bind("draftId", draftId).fetch().rowsUpdated();
+                """).bind("projectId", projectId).bind("draftId", draftId).fetch().rowsUpdated()
+                .flatMap(updated -> updated == 0 ? Mono.just(0L) : databaseClient.sql("""
+                        UPDATE comic_drama_shot_drafts SET status='discarded'
+                        WHERE script_project_id=:projectId AND id<>:draftId AND status='pending'
+                        """).bind("projectId", projectId).bind("draftId", draftId).fetch().rowsUpdated().thenReturn(updated));
     }
 
     /** 在剧本与漫剧修订均未变化时保存镜头草稿编辑结果。 */
@@ -530,9 +616,9 @@ public class ComicDramaRepository {
         DatabaseClient.GenericExecuteSpec spec = databaseClient.sql("""
                 INSERT INTO comic_drama_shots(id,script_project_id,source_episode_id,source_scene_id,source_script_excerpt,
                     shot_number,sort_order,duration_seconds,shot_size,composition,visual_description,action_description,
-                    camera_movement,lighting_atmosphere,dialogue_voiceover,sound_description,style_override,production_status)
+                    camera_movement,lighting_atmosphere,dialogue_voiceover,sound_description,style_override,include_subtitles,production_status)
                 VALUES (:id,:projectId,:episodeId,:sceneId,:excerpt,:shotNumber,:sortOrder,:duration,:shotSize,:composition,
-                    :visual,:action,:camera,:lighting,:dialogue,:sound,:style,:status)
+                    :visual,:action,:camera,:lighting,:dialogue,:sound,:style,:includeSubtitles,:status)
                 ON CONFLICT (id) DO UPDATE SET source_episode_id=EXCLUDED.source_episode_id, source_scene_id=EXCLUDED.source_scene_id,
                     source_script_excerpt=EXCLUDED.source_script_excerpt, shot_number=EXCLUDED.shot_number,
                     sort_order=EXCLUDED.sort_order,duration_seconds=EXCLUDED.duration_seconds,shot_size=EXCLUDED.shot_size,
@@ -540,6 +626,7 @@ public class ComicDramaRepository {
                     action_description=EXCLUDED.action_description,camera_movement=EXCLUDED.camera_movement,
                     lighting_atmosphere=EXCLUDED.lighting_atmosphere,dialogue_voiceover=EXCLUDED.dialogue_voiceover,
                     sound_description=EXCLUDED.sound_description,style_override=EXCLUDED.style_override,
+                    include_subtitles=EXCLUDED.include_subtitles,
                     production_status=EXCLUDED.production_status,revision=comic_drama_shots.revision+1,updated_at=CURRENT_TIMESTAMP
                 WHERE comic_drama_shots.script_project_id=EXCLUDED.script_project_id AND comic_drama_shots.revision=:revision
                 RETURNING revision
@@ -552,6 +639,7 @@ public class ComicDramaRepository {
                 .bind("action", text(shot.actionDescription())).bind("camera", text(shot.cameraMovement()))
                 .bind("lighting", text(shot.lightingAtmosphere())).bind("dialogue", text(shot.dialogueVoiceover()))
                 .bind("sound", text(shot.soundDescription())).bind("style", text(shot.styleOverride()))
+                .bind("includeSubtitles", shot.includeSubtitles())
                 .bind("status", shot.productionStatus()).bind("revision", shot.revision())
                 .map((row, metadata) -> value(row, "revision", Long.class, 0L)).one();
     }
@@ -581,10 +669,83 @@ public class ComicDramaRepository {
                 .bind("projectId", projectId).bind("shotId", item.getT2()).fetch().rowsUpdated()).then();
     }
 
+    /**
+     * 读取项目或指定镜头仍登记的媒体文本，供删除前收集存储键。
+     *
+     * @param projectId 漫剧项目标识
+     * @param shotIds 只收集这些镜头时传入；为空表示整个项目
+     * @return 结果 JSON、参考媒体 JSON 或音频存储键
+     */
+    public Flux<String> listMediaPayloads(String projectId, List<String> shotIds) {
+        if (shotIds != null && shotIds.isEmpty()) {
+            return Flux.empty();
+        }
+        boolean scoped = shotIds != null;
+        String sql = scoped ? """
+                SELECT result_data::text AS payload FROM comic_drama_media_results
+                WHERE script_project_id=:projectId AND target_type='shot' AND target_id IN (:shotIds)
+                UNION ALL
+                SELECT audio_storage_key FROM comic_drama_voice_tracks
+                WHERE script_project_id=:projectId AND shot_id IN (:shotIds) AND COALESCE(audio_storage_key, '') <> ''
+                """ : """
+                SELECT result_data::text AS payload FROM comic_drama_media_results WHERE script_project_id=:projectId
+                UNION ALL
+                SELECT reference_media::text FROM comic_drama_asset_versions version
+                JOIN comic_drama_assets asset ON asset.id=version.asset_id
+                WHERE asset.script_project_id=:projectId
+                UNION ALL
+                SELECT audio_storage_key FROM comic_drama_voice_tracks
+                WHERE script_project_id=:projectId AND COALESCE(audio_storage_key, '') <> ''
+                """;
+        DatabaseClient.GenericExecuteSpec spec = databaseClient.sql(sql).bind("projectId", projectId);
+        if (scoped) {
+            spec = spec.bind("shotIds", shotIds);
+        }
+        return spec.map((row, metadata) -> row.get("payload", String.class)).all();
+    }
+
+    /** 删除镜头自己的媒体结果，资产版本上的共享参考图不在此列。 */
+    public Mono<Void> deleteShotMediaResults(String projectId, String shotId) {
+        return databaseClient.sql("""
+                DELETE FROM comic_drama_media_results
+                WHERE script_project_id=:projectId AND target_type='shot' AND target_id=:shotId
+                """).bind("projectId", projectId).bind("shotId", shotId).fetch().rowsUpdated().then();
+    }
+
     /** 删除项目内指定镜头。 */
     public Mono<Long> deleteShot(String projectId, String shotId) {
         return databaseClient.sql("DELETE FROM comic_drama_shots WHERE script_project_id=:projectId AND id=:shotId")
                 .bind("projectId", projectId).bind("shotId", shotId).fetch().rowsUpdated();
+    }
+
+    /**
+     * 批量删除被新拆分草稿覆盖替换的旧镜头，并同步清理无外键级联的镜头级媒体、变更影响与画布绑定。
+     *
+     * @param projectId 漫剧项目标识
+     * @param shotIds 待替换删除的镜头标识列表
+     * @return 删除完成信号
+     */
+    public Mono<Void> deleteShotsForReplacement(String projectId, List<String> shotIds) {
+        if (shotIds == null || shotIds.isEmpty()) {
+            return Mono.empty();
+        }
+        return databaseClient.sql("""
+                DELETE FROM comic_drama_media_results
+                WHERE script_project_id=:projectId AND target_type='shot' AND target_id IN (:shotIds)
+                """).bind("projectId", projectId).bind("shotIds", shotIds).fetch().rowsUpdated()
+                .then(databaseClient.sql("""
+                        DELETE FROM comic_drama_change_impacts
+                        WHERE script_project_id=:projectId AND target_type='shot' AND target_id IN (:shotIds)
+                        """).bind("projectId", projectId).bind("shotIds", shotIds).fetch().rowsUpdated())
+                .then(databaseClient.sql("""
+                        DELETE FROM comic_drama_canvas_bindings
+                        WHERE script_project_id=:projectId AND target_type='shot' AND target_id IN (:shotIds)
+                        """).bind("projectId", projectId).bind("shotIds", shotIds).fetch().rowsUpdated())
+                .then(databaseClient.sql("""
+                        DELETE FROM comic_drama_shots
+                        WHERE script_project_id=:projectId AND id IN (:shotIds)
+                        """).bind("projectId", projectId).bind("shotIds", shotIds).fetch().rowsUpdated())
+                .then();
     }
 
     /** 查询镜头删除前关联的媒体结果。 */
@@ -1389,6 +1550,7 @@ public class ComicDramaRepository {
                 row.get("action_description", String.class), row.get("camera_movement", String.class),
                 row.get("lighting_atmosphere", String.class), row.get("dialogue_voiceover", String.class),
                 row.get("sound_description", String.class), row.get("style_override", String.class),
+                Boolean.TRUE.equals(value(row, "include_subtitles", Boolean.class, Boolean.FALSE)),
                 row.get("production_status", String.class), array(row, "asset_version_ids").toJavaList(String.class),
                 value(row, "revision", Long.class, 0L), row.get("created_at", OffsetDateTime.class),
                 row.get("updated_at", OffsetDateTime.class));
@@ -1466,6 +1628,134 @@ public class ComicDramaRepository {
         return new ComicDramaDtos.CanvasBinding(row.get("id", String.class), row.get("target_type", String.class),
                 row.get("target_id", String.class), row.get("canvas_id", String.class), row.get("node_id", String.class),
                 object(row, "binding_data"), row.get("created_at", OffsetDateTime.class),
+                row.get("updated_at", OffsetDateTime.class));
+    }
+
+    /**
+     * 查询漫剧项目绑定的AI制片助手会话标识。
+     *
+     * @param userId 当前用户ID
+     * @param projectId 项目ID
+     * @return 会话标识，未绑定时为空
+     */
+    public Mono<String> getAgentSessionId(Long userId, String projectId) {
+        return databaseClient.sql("""
+                SELECT agent_session_id FROM comic_drama_projects
+                WHERE script_project_id=:projectId AND user_id=:userId
+                """).bind("projectId", projectId).bind("userId", userId)
+                .map((row, metadata) -> text(row.get("agent_session_id", String.class))).one()
+                .filter(StringUtils::hasText);
+    }
+
+    /**
+     * 更新漫剧项目绑定的AI制片助手会话标识。
+     *
+     * @param userId 当前用户ID
+     * @param projectId 项目ID
+     * @param sessionId 会话标识，允许为空表示重置会话
+     * @return 受影响行数
+     */
+    public Mono<Long> updateAgentSessionId(Long userId, String projectId, String sessionId) {
+        return bindNullable(databaseClient.sql("""
+                UPDATE comic_drama_projects SET agent_session_id=:sessionId, updated_at=NOW()
+                WHERE script_project_id=:projectId AND user_id=:userId
+                """).bind("projectId", projectId).bind("userId", userId), "sessionId", sessionId, String.class)
+                .fetch().rowsUpdated();
+    }
+
+    /**
+     * 插入或更新单集一键出集流水线状态。
+     *
+     * @param userId 发起用户ID
+     * @param pipeline 流水线记录
+     * @return 受影响行数
+     */
+    public Mono<Long> saveEpisodePipeline(Long userId, ComicDramaDtos.EpisodePipeline pipeline) {
+        DatabaseClient.GenericExecuteSpec spec = databaseClient.sql("""
+                INSERT INTO comic_drama_episode_pipelines(
+                    id, script_project_id, user_id, episode_id, execution_mode, current_step, status,
+                    config_json, progress_json, error_message, created_at, updated_at)
+                VALUES (
+                    :id, :projectId, :userId, :episodeId, :executionMode, :currentStep, :status,
+                    CAST(:configJson AS jsonb), CAST(:progressJson AS jsonb), :errorMessage, NOW(), NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    execution_mode=EXCLUDED.execution_mode,
+                    current_step=EXCLUDED.current_step,
+                    status=EXCLUDED.status,
+                    config_json=EXCLUDED.config_json,
+                    progress_json=EXCLUDED.progress_json,
+                    error_message=EXCLUDED.error_message,
+                    updated_at=NOW()
+                """).bind("id", pipeline.id())
+                .bind("projectId", pipeline.projectId())
+                .bind("userId", userId)
+                .bind("executionMode", text(pipeline.executionMode()))
+                .bind("currentStep", text(pipeline.currentStep()))
+                .bind("status", text(pipeline.status()))
+                .bind("configJson", json(pipeline.config()))
+                .bind("progressJson", json(pipeline.progress()))
+                .bind("errorMessage", text(pipeline.errorMessage()));
+        spec = bindNullable(spec, "episodeId", pipeline.episodeId(), String.class);
+        return spec.fetch().rowsUpdated();
+    }
+
+    /**
+     * 按主键查询单集一键出集流水线记录。
+     *
+     * @param userId 用户ID
+     * @param projectId 项目ID
+     * @param pipelineId 流水线ID
+     * @return 流水线记录
+     */
+    public Mono<ComicDramaDtos.EpisodePipeline> getEpisodePipeline(Long userId, String projectId, String pipelineId) {
+        return databaseClient.sql("""
+                SELECT * FROM comic_drama_episode_pipelines
+                WHERE id=:pipelineId AND script_project_id=:projectId AND user_id=:userId
+                """).bind("pipelineId", pipelineId).bind("projectId", projectId).bind("userId", userId)
+                .map((row, metadata) -> mapEpisodePipeline(row)).one();
+    }
+
+    /**
+     * 查询项目或指定分集最近一次一键出集流水线记录。
+     *
+     * @param userId 用户ID
+     * @param projectId 项目ID
+     * @param episodeId 分集ID，可为空
+     * @return 最近一次流水线记录
+     */
+    public Mono<ComicDramaDtos.EpisodePipeline> getLatestEpisodePipeline(Long userId, String projectId, String episodeId) {
+        String sql = StringUtils.hasText(episodeId)
+                ? """
+                  SELECT * FROM comic_drama_episode_pipelines
+                  WHERE script_project_id=:projectId AND user_id=:userId AND episode_id=:episodeId
+                  ORDER BY updated_at DESC, created_at DESC LIMIT 1
+                  """
+                : """
+                  SELECT * FROM comic_drama_episode_pipelines
+                  WHERE script_project_id=:projectId AND user_id=:userId
+                  ORDER BY updated_at DESC, created_at DESC LIMIT 1
+                  """;
+        DatabaseClient.GenericExecuteSpec spec = databaseClient.sql(sql)
+                .bind("projectId", projectId).bind("userId", userId);
+        if (StringUtils.hasText(episodeId)) {
+            spec = spec.bind("episodeId", episodeId.trim());
+        }
+        return spec.map((row, metadata) -> mapEpisodePipeline(row)).one();
+    }
+
+    /** 映射单集流水线记录。 */
+    private ComicDramaDtos.EpisodePipeline mapEpisodePipeline(Row row) {
+        return new ComicDramaDtos.EpisodePipeline(
+                row.get("id", String.class),
+                row.get("script_project_id", String.class),
+                row.get("episode_id", String.class),
+                row.get("execution_mode", String.class),
+                row.get("current_step", String.class),
+                row.get("status", String.class),
+                object(row, "config_json"),
+                object(row, "progress_json"),
+                text(row.get("error_message", String.class)),
+                row.get("created_at", OffsetDateTime.class),
                 row.get("updated_at", OffsetDateTime.class));
     }
 

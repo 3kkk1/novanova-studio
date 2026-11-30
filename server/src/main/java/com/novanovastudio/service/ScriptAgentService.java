@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import com.novanovastudio.common.CreditAmounts;
 
 import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.novanovastudio.agent.AgentScopeAgentFactory;
 import com.novanovastudio.agent.AgentScopeModelFactory;
@@ -170,12 +171,17 @@ public class ScriptAgentService {
         JSONObject sourceData = scriptService.targetSnapshot(snapshot, targetType, targetId);
         Map<String, Object> context = adaptationContext(request, snapshot, facts);
         validateContextSize(context, targetType);
+        int episodeSeconds = ScriptDurationBudget.clampEpisodeSeconds(request.settings().episodeDurationSeconds());
+        String durationBudget = "episodes".equals(targetType)
+                ? ScriptDurationBudget.episodePlanInstruction(episodeSeconds)
+                : "episode".equals(targetType) ? ScriptDurationBudget.episodeBodyInstruction(episodeSeconds) : "";
         String instruction = "根据confirmedFacts中的已确认事实改编。形式=" + request.settings().format()
                 + "；目标集数=" + request.settings().episodeCount()
-                + "；单集秒数=" + request.settings().episodeDurationSeconds()
+                + "；单集秒数=" + episodeSeconds
                 + "；节奏=" + request.settings().pacing()
                 + "；改编程度=" + request.settings().adaptationLevel()
-                + "。不得把推测当作原文事实；正文块origin填original表示来自原著事实，填adapted表示AI新增的情节或对白；"
+                + "。" + durationBudget
+                + "不得把推测当作原文事实；正文块origin填original表示来自原著事实，填adapted表示AI新增的情节或对白；"
                 + "正文内容里只写剧本本身，不要写【改编创作】之类的标记。"
                 + "只生成当前阶段的结构化草稿，不改动当前项目中非目标内容。"
                 + ("episode".equals(targetType)
@@ -186,10 +192,12 @@ public class ScriptAgentService {
                 + (Set.of("characters", "world").contains(targetType)
                         ? "证据少于3条的次要条目只填写名称、身份与简介，其余设定字段留空，不得编造。" : "");
         ScriptDtos.GenerateDraftRequest draftRequest = new ScriptDtos.GenerateDraftRequest(request.projectId(),
-                request.expectedRevision(), actionType, targetType, targetId, instruction, request.model());
+                request.expectedRevision(), actionType, targetType, targetId, instruction, request.model(), episodeSeconds);
         return currentUserProvider.currentUserId().flatMap(userId -> modelFactory.resolveTextModel(request.model())
                 .flatMap(model -> executeChargedOperation(userId, model.ownerTeamId(), prepaid ? BigDecimal.ZERO : model.creditCost(), "小说改编草稿生成", operationId ->
                         callDraftAgent(userId, operationId, model, draftRequest, context)
+                                .doOnNext(generated -> ScriptDurationBudget.applyEpisodeDuration(
+                                        generated == null ? null : generated.draftData(), targetType, episodeSeconds, true))
                                 .flatMap(generated -> validateGeneratedDraft(generated, actionType, targetType, targetId, snapshot))
                                 .flatMap(data -> {
                                     Mono<ScriptDtos.AiDraft> save = scriptService.saveAiDraft(userId,
@@ -280,17 +288,54 @@ public class ScriptAgentService {
                     JSONObject sourceData = scriptService.targetSnapshot(snapshot, request.targetType(), request.targetId());
                     Object context = buildContext(snapshot, request.targetType(), request.targetId());
                     validateContextSize(context, request.targetType());
+                    ScriptDtos.EpisodeSummary targetEpisode = "episode".equals(request.targetType())
+                            ? findTargetEpisode(snapshot, "episode", request.targetId()).episode() : null;
+                    int episodeSeconds = ScriptDurationBudget.resolveEpisodeSeconds(
+                            request.episodeDurationSeconds(), targetEpisode, snapshot.project().overview());
+                    boolean forceDuration = request.episodeDurationSeconds() != null && request.episodeDurationSeconds() > 0;
+                    ScriptDtos.GenerateDraftRequest effectiveRequest = withDurationBudgetInstruction(
+                            request, episodeSeconds);
                     return modelFactory.resolveTextModel(request.model())
                             .flatMap(model -> pricingService.requireCredits(model.modelConfigId(), request.actionType())
                                     .flatMap(credits -> executeChargedOperation(
                                             userId, model.ownerTeamId(), credits, "剧本AI草稿生成", operationId -> callDraftAgent(
-                                                    userId, operationId, model, request, context)
+                                                    userId, operationId, model, effectiveRequest, context)
+                                                    .doOnNext(generated -> {
+                                                        if (Set.of("episodePlan", "episodeDraft").contains(request.actionType())) {
+                                                            ScriptDurationBudget.applyEpisodeDuration(
+                                                                    generated == null ? null : generated.draftData(),
+                                                                    request.targetType(), episodeSeconds, forceDuration);
+                                                        }
+                                                    })
                                                     .flatMap(generated -> validateGeneratedDraft(generated, request.actionType(),
                                                             request.targetType(), request.targetId(), snapshot))
                                                     .flatMap(draftData -> scriptService.saveAiDraft(userId, request.projectId(),
                                                             request.expectedRevision(), request.actionType(), request.targetType(), request.targetId(),
-                                                            request.instruction(), model.modelValue(), credits, sourceData, draftData)))));
+                                                            effectiveRequest.instruction(), model.modelValue(), credits, sourceData, draftData)))));
                 }));
+    }
+
+    /**
+     * 为分集规划与单集正文动作追加单集时长与场次篇幅预算说明。
+     *
+     * @param request 原始草稿生成请求
+     * @param episodeSeconds 本次采用的单集目标秒数
+     * @return 追加了时长预算的草稿请求
+     */
+    private ScriptDtos.GenerateDraftRequest withDurationBudgetInstruction(
+            ScriptDtos.GenerateDraftRequest request, int episodeSeconds) {
+        String budget = switch (request.actionType()) {
+            case "episodePlan" -> ScriptDurationBudget.episodePlanInstruction(episodeSeconds);
+            case "episodeDraft" -> ScriptDurationBudget.episodeBodyInstruction(episodeSeconds);
+            default -> "";
+        };
+        if (budget.isEmpty()) {
+            return request;
+        }
+        String userInstruction = request.instruction() == null ? "" : request.instruction().trim();
+        String merged = userInstruction.isEmpty() ? budget : budget + "\n用户补充要求：" + userInstruction;
+        return new ScriptDtos.GenerateDraftRequest(request.projectId(), request.expectedRevision(),
+                request.actionType(), request.targetType(), request.targetId(), merged, request.model(), episodeSeconds);
     }
 
     /**
@@ -428,7 +473,17 @@ public class ScriptAgentService {
                     return agent.call(requestBody, resultType, RuntimeContext.builder()
                                     .sessionId("script:" + operationId).userId(String.valueOf(userId)).build())
                             .timeout(Duration.ofSeconds(properties.timeoutSettings().scriptAgentTimeoutSeconds()))
-                            .map(message -> message.getStructuredData(resultType))
+                            .map(message -> {
+                                if (!message.hasStructuredData()) {
+                                    String responseText = message.getTextContent();
+                                    log.error("剧本Agent未提交结构化结果：操作标识={}，模型={}，结果类型={}，正文字符数={}",
+                                            operationId, model.modelValue(), resultType.getSimpleName(),
+                                            responseText == null ? 0 : responseText.length());
+                                    throw new BusinessException(ErrorCode.THIRD_PARTY_CALL_ERROR,
+                                            "剧本Agent未返回结构化结果，请重试");
+                                }
+                                return message.getStructuredData(resultType);
+                            })
                             .switchIfEmpty(Mono.error(new BusinessException(ErrorCode.THIRD_PARTY_CALL_ERROR,
                                     "剧本Agent未返回结构化结果")))
                             .doFinally(signal -> agent.close());
@@ -564,8 +619,14 @@ public class ScriptAgentService {
                 case "characters" -> validateCharacterDraft(ScriptStructuredDraftParser.parseCharacterDraft(draft));
                 case "world" -> validateWorldDraft(ScriptStructuredDraftParser.parseWorldDraft(draft));
                 case "episodes" -> validateEpisodePlanDraft(ScriptStructuredDraftParser.parseEpisodePlanDraft(draft));
-                case "episode" -> validateEpisodeDetail(ScriptStructuredDraftParser.parseEpisodeDetail(draft), targetId, snapshot);
-                case "scene" -> validateScene(ScriptStructuredDraftParser.parseScene(draft), targetId, snapshot);
+                case "episode" -> {
+                    syncDialogueCharactersIntoScenes(draft, snapshot);
+                    validateEpisodeDetail(ScriptStructuredDraftParser.parseEpisodeDetail(draft), targetId, snapshot);
+                }
+                case "scene" -> {
+                    syncDialogueCharactersIntoScene(draft, formalCharacterIds(snapshot));
+                    validateScene(ScriptStructuredDraftParser.parseScene(draft), targetId, snapshot);
+                }
                 case "block" -> validateBlock(ScriptStructuredDraftParser.parseScriptBlock(draft), targetId, snapshot);
                 default -> throw invalidAgentResult("剧本Agent返回了不支持的目标类型");
             }
@@ -694,6 +755,74 @@ public class ScriptAgentService {
         requireAgentResult(ids.size() == draft.episodes().size(), "剧本Agent返回了重复的分集标识");
         draft.episodes().forEach(episode -> requireAgentResult(episode.episodeNumber() == episode.sortOrder() + 1,
                 "剧本Agent返回的集号不连续"));
+    }
+
+    /**
+     * 补齐整集草稿各场次的出场人物列表：对白块中合法的正式人物（如电话、画外音或模型漏列）自动并入所属场次。
+     *
+     * @param episodeDraft JSONObject 整集草稿对象
+     * @param snapshot ProjectSnapshot 当前正式项目快照
+     */
+    private void syncDialogueCharactersIntoScenes(JSONObject episodeDraft, ScriptDtos.ProjectSnapshot snapshot) {
+        JSONArray scenes = episodeDraft.getJSONArray("scenes");
+        if (scenes == null || scenes.isEmpty()) {
+            return;
+        }
+        Set<String> validCharacterIds = formalCharacterIds(snapshot);
+        for (int index = 0; index < scenes.size(); index++) {
+            JSONObject scene = scenes.getJSONObject(index);
+            if (scene != null) {
+                syncDialogueCharactersIntoScene(scene, validCharacterIds);
+            }
+        }
+    }
+
+    /**
+     * 将单个场次对白块中已存在于正式人物表的 characterId 去重补入场次 characterIds，非法标识保持原样交由后续校验拒绝。
+     *
+     * @param scene JSONObject 场次草稿对象
+     * @param validCharacterIds Set&lt;String&gt; 正式项目人物标识集合
+     */
+    private void syncDialogueCharactersIntoScene(JSONObject scene, Set<String> validCharacterIds) {
+        JSONArray blocks = scene.getJSONArray("blocks");
+        if (blocks == null || blocks.isEmpty()) {
+            return;
+        }
+        JSONArray characterIds = scene.getJSONArray("characterIds");
+        Set<String> present = new java.util.LinkedHashSet<>();
+        if (characterIds != null) {
+            for (int index = 0; index < characterIds.size(); index++) {
+                String existing = characterIds.getString(index);
+                if (existing != null) {
+                    present.add(existing);
+                }
+            }
+        }
+        for (int index = 0; index < blocks.size(); index++) {
+            JSONObject block = blocks.getJSONObject(index);
+            if (block == null || !"dialogue".equals(block.getString("blockType"))) {
+                continue;
+            }
+            String speakerId = block.getString("characterId");
+            if (StringUtils.hasText(speakerId) && validCharacterIds.contains(speakerId) && present.add(speakerId)) {
+                if (characterIds == null) {
+                    characterIds = new JSONArray();
+                    scene.put("characterIds", characterIds);
+                }
+                characterIds.add(speakerId);
+            }
+        }
+    }
+
+    /**
+     * 提取当前项目快照中的正式人物标识集合。
+     *
+     * @param snapshot ProjectSnapshot 当前正式项目快照
+     * @return Set&lt;String&gt; 正式人物标识集合
+     */
+    private Set<String> formalCharacterIds(ScriptDtos.ProjectSnapshot snapshot) {
+        return snapshot.project().characters().stream().map(ScriptDtos.Character::id)
+                .collect(java.util.stream.Collectors.toSet());
     }
 
     /**

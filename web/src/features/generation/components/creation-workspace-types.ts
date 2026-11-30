@@ -39,6 +39,10 @@ export type CreationThreadRound = {
     activeThinkingId?: string;
     /** 思考已结束或尚未开始，请求仍在进行且回复还没到达。 */
     awaitingReply?: boolean;
+    /** 当前轮次是否启用流式弹簧气泡动效（实时对话进行中）。 */
+    streamingReply?: boolean;
+    /** 当前轮次是否处于扫光“思考中”胶囊阶段。 */
+    thinkingReply?: boolean;
     activities?: AgentActivityState[];
     statusText: string;
     assistantText?: string;
@@ -138,6 +142,8 @@ export type CreationComposerProps = {
     canSubmit: boolean;
     /** 下一句将消耗的积分；null 表示无法报价，undefined 表示本次提交不涉及扣费、不展示价格。 */
     creditCost?: CreditAmount | null;
+    /** 不可报价时的具体原因说明，鼠标悬停在“不可报价”按钮上时展示。 */
+    quoteUnavailableReason?: string | null;
     /** 输入框上方展示的通用提示内容（如工作流参数选择卡片）。 */
     notice?: ReactNode;
     compact?: boolean;

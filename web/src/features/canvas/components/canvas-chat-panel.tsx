@@ -2,14 +2,14 @@
 import { useTranslation } from "@/features/locale/use-translation";
 
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { App, Tooltip } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { App, Button, Dropdown, Tooltip } from "antd";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
-import { Copy, PanelRightClose, Plus, Square } from "lucide-react";
-import { ThinkingBlock } from "@/features/chat";
+import { AudioLines, Box, Boxes, Check, CheckCircle2, ChevronDown, CircleAlert, Clapperboard, Copy, FileText, Image as ImageIcon, MessageSquarePlus, PanelRightClose, Video, X, XCircle } from "lucide-react";
 import type { ThinkingBlockState } from "@/features/chat/types";
+import { StreamingReplyBubble } from "@/features/generation/components/streaming-reply-bubble";
 import { ModelPicker } from "@/features/settings/components/model-picker";
 import { CreationSettingsModal } from "@/features/generation/components/creation-settings-modal";
 import { ChoiceGroup } from "@/features/generation/components/creation-message-thread";
@@ -17,14 +17,26 @@ import { ASK_USER_MODEL_CONFIG, CONTINUE_AFTER_MODEL_CONFIG, MODEL_CONFIG_CONFIR
 import type { AiConfig } from "@/features/settings/stores/use-config-store";
 import { useCopyText } from "@/shared/hooks/use-copy-text";
 import type { CanvasTheme } from "@/shared/lib/canvas-theme";
-import type { CanvasAssistantChoice, CanvasAssistantMessage, CanvasAssistantReference, CanvasNode } from "../types";
+import type {
+    CanvasAgentBatchItem,
+    CanvasAgentPendingApproval,
+    CanvasAgentQueuedPrompt,
+    CanvasAssistantChoice,
+    CanvasAssistantMessage,
+    CanvasAssistantReference,
+    CanvasAssistantSession,
+    CanvasAssistantTraceStep,
+    CanvasNode,
+} from "../types";
 import type { GenerationStyleOption } from "@/services/api/server";
 import { formatGroupedGenerationStyleMessage } from "@/features/generation/lib/style-command";
 import { MAX_GENERATION_STYLE_SELECTION_COUNT } from "@/features/generation/lib/generation-style-library";
 import { GenerationStyleChips, useGenerationStyles } from "@/features/generation/components/generation-style-picker";
 import { isImageNode, isTextNode, isVideoNode } from "../domain/canvas-node";
 import { buildCanvasAgentMentionMessage, formatCanvasAgentMentionDisplayText, readCanvasAgentMentionNodeIds } from "../utils/canvas-agent-mentions";
-import { AgentChatComposer } from "./canvas-agent-chat-ui";
+import { AgentChatComposer, type CanvasAgentSkillOption } from "./canvas-agent-composer";
+import { CanvasAgentPlanTimeline } from "./canvas-agent-plan-timeline";
+import { CanvasAgentThinkingRow } from "./canvas-agent-thinking-row";
 import { useCanvasTheme } from "./canvas-theme-provider";
 
 const DEFAULT_PANEL_WIDTH = 380;
@@ -36,10 +48,28 @@ const KEYBOARD_RESIZE_STEP = 24;
 type CanvasChatPanelProps = {
     onCollapse: () => void;
     nodes: CanvasNode[];
+    selectedNodeIds?: Set<string>;
     onNodeDropRef?: React.MutableRefObject<((nodeId: string) => void) | null>;
     messages: CanvasAssistantMessage[];
+    sessions?: CanvasAssistantSession[];
+    onSelectSession?: (sessionId: string) => void;
     completedThinkings?: ThinkingBlockState[];
     activeThinking?: ThinkingBlockState | null;
+    activeSteps?: CanvasAssistantTraceStep[];
+    onFocusNode?: (nodeId: string) => void;
+    onRetryBatchItem?: (item: CanvasAgentBatchItem) => void;
+    queuedPrompts?: CanvasAgentQueuedPrompt[];
+    onRemoveQueuedPrompt?: (id: string) => void;
+    pendingApproval?: CanvasAgentPendingApproval | null;
+    onResolveApproval?: (approved: boolean) => void;
+    approvalMode?: "auto" | "manual";
+    onApprovalModeChange?: (mode: "auto" | "manual") => void;
+    agentMode?: "agent" | "chat";
+    onAgentModeChange?: (mode: "agent" | "chat") => void;
+    skillOptions?: CanvasAgentSkillOption[];
+    selectedSkill?: CanvasAgentSkillOption | null;
+    onSkillSelect?: (skill: CanvasAgentSkillOption | null) => void;
+    contextUsagePercent?: number;
     onSend: (text: string, references?: CanvasAssistantReference[], generationStyleIds?: number[], generationStyles?: GenerationStyleOption[], agentText?: string) => void;
     onNewSession: () => void;
     onStop: () => void;
@@ -58,16 +88,34 @@ type CanvasChatPanelProps = {
 };
 
 /**
- * 基于 assistant-ui 的画布 AI 对话面板
- * 承载画布内的对话、节点引用和模型选择交互
+ * 画布 AI 协作侧边栏面板
+ * 承载多会话切换、折叠式思考/步骤轨迹、消息内的任务执行时间线、审批拦截、节点上下文联动和运行中排队。
  */
 export function CanvasChatPanel({
     onCollapse,
     nodes,
+    selectedNodeIds,
     onNodeDropRef,
     messages,
+    sessions = [],
+    onSelectSession,
     completedThinkings = [],
     activeThinking = null,
+    activeSteps = [],
+    onFocusNode,
+    onRetryBatchItem,
+    queuedPrompts = [],
+    onRemoveQueuedPrompt,
+    pendingApproval = null,
+    onResolveApproval,
+    approvalMode = "auto",
+    onApprovalModeChange,
+    agentMode = "agent",
+    onAgentModeChange,
+    skillOptions = [],
+    selectedSkill = null,
+    onSkillSelect,
+    contextUsagePercent,
     onSend,
     onNewSession,
     onStop,
@@ -103,6 +151,33 @@ export function CanvasChatPanel({
     const [modelConfigContinueMessageId, setModelConfigContinueMessageId] = useState<string | null>(null);
     const actionableMessageId = latestUnansweredAssistantId(messages);
     const droppedNodes = nodes.filter((node) => droppedNodeIds.has(node.id));
+    const selectedNodes = useMemo(
+        () => (selectedNodeIds && selectedNodeIds.size > 0 ? nodes.filter((node) => selectedNodeIds.has(node.id)) : []),
+        [nodes, selectedNodeIds],
+    );
+    const activeSession = useMemo(() => sessions.find((item) => item.id === sessionId) || null, [sessions, sessionId]);
+    const liveThinkings = useMemo(
+        () => [
+            ...completedThinkings.map((item) => ({ id: item.id, text: item.text, durationMs: item.durationMs })),
+            ...(activeThinking ? [{ id: activeThinking.id, text: activeThinking.text, durationMs: activeThinking.durationMs }] : []),
+        ],
+        [activeThinking, completedThinkings],
+    );
+    const computedContextUsageDetail = useMemo(() => {
+        const systemTokens = 820;
+        const nodeTokens = Math.round(((selectedNodes.length + droppedNodes.length) * 180) / 2);
+        const historyTokens = Math.round(messages.reduce((sum, item) => sum + item.text.length, 0) / 2);
+        const skillTokens = (selectedSkill ? 360 : 0) + selectedStyles.length * 120;
+        return {
+            maxTokens: 32000,
+            segments: [
+                { key: "system", label: "系统提示词", color: "#6366f1", tokens: systemTokens },
+                { key: "nodes", label: "画布节点上下文", color: "#10b981", tokens: nodeTokens },
+                { key: "messages", label: "对话消息", color: "#f59e0b", tokens: historyTokens },
+                { key: "skills", label: "技能与风格", color: "#ec4899", tokens: skillTokens },
+            ],
+        };
+    }, [droppedNodes.length, messages, selectedNodes.length, selectedSkill, selectedStyles.length]);
 
     useEffect(() => {
         if (initialPromptAppliedRef.current || !initialPrompt) return;
@@ -160,14 +235,31 @@ export function CanvasChatPanel({
         };
     }, [onNodeDropRef]);
 
-    // 自动滚动到底部
-    useEffect(() => {
+    const scrollToBottom = useCallback(() => {
         if (scrollRef.current) {
             scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
-    }, [activeThinking, completedThinkings, messages, isQueued, isStreaming]);
+    }, []);
+
+    // 自动滚动到底部
+    useEffect(() => {
+        scrollToBottom();
+    }, [activeThinking, completedThinkings, messages, isQueued, isStreaming, scrollToBottom]);
 
     const requestActive = isStreaming || isQueued;
+    const lastMessage = messages.at(-1);
+    const liveReplyMessage = requestActive && lastMessage && lastMessage.role !== "user" ? lastMessage : null;
+    const staticMessages = liveReplyMessage ? messages.slice(0, -1) : messages;
+    const latestUserMessageId = messages.findLast((item) => item.role === "user")?.id || "live-reply";
+    const assistantBubbleBg = `color-mix(in srgb, ${theme.node.text} 6%, ${theme.node.panel})`;
+    const liveReplyText = liveReplyMessage
+        ? (() => {
+              const baseText = liveReplyMessage.role === "assistant" ? stripAgentActionTokens(liveReplyMessage.text) : liveReplyMessage.text;
+              return liveReplyMessage.role === "system" && liveReplyMessage.meta && !baseText.includes(liveReplyMessage.meta)
+                  ? `${baseText}\n${liveReplyMessage.meta}`
+                  : baseText;
+          })()
+        : "";
 
     useEffect(() => {
         const handleWindowResize = () => setPanelWidth((current) => clampPanelWidth(current));
@@ -241,94 +333,242 @@ export function CanvasChatPanel({
                 />
             </button>
             {/* 标题栏 */}
-            <div className="flex items-center justify-between px-4 py-3 text-sm font-medium shrink-0" style={{ borderBottom: `1px solid ${theme.toolbar.border}` }}>
-                <span>{translate("canvas.canvasAgent")}</span>
-                <div className="flex items-center gap-1">
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium shrink-0" style={{ borderBottom: `1px solid ${theme.toolbar.border}` }}>
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                    {sessions.length > 0 && onSelectSession ? (
+                        <Dropdown
+                            trigger={["click"]}
+                            menu={{
+                                items: sessions
+                                    .slice()
+                                    .reverse()
+                                    .map((session) => ({
+                                        key: session.id,
+                                        label: (
+                                            <div className="flex max-w-[240px] items-center justify-between gap-2">
+                                                <span className="truncate">{session.title || translate("canvas.newConversation")}</span>
+                                                {session.id === sessionId ? <Check className="size-3.5 shrink-0" /> : null}
+                                            </div>
+                                        ),
+                                        onClick: () => {
+                                            if (!requestActive) onSelectSession(session.id);
+                                        },
+                                    })),
+                            }}
+                        >
+                            <button
+                                type="button"
+                                className="flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left transition hover:opacity-90"
+                                style={{ color: theme.node.text }}
+                                title={activeSession?.title || translate("canvas.canvasAgent")}
+                            >
+                                <span
+                                    className="grid size-6 shrink-0 place-items-center rounded-md"
+                                    style={{
+                                        background: selectedSkill || activeSession?.skillName
+                                            ? "color-mix(in srgb, #f59e0b 18%, transparent)"
+                                            : `color-mix(in srgb, ${theme.node.text} 8%, transparent)`,
+                                        color: selectedSkill || activeSession?.skillName ? "#f59e0b" : theme.node.muted,
+                                    }}
+                                >
+                                    <Clapperboard className="size-3.5" />
+                                </span>
+                                {selectedSkill?.name || activeSession?.skillName ? (
+                                    <span className="shrink-0 text-xs font-semibold" style={{ color: "#f59e0b" }}>
+                                        技能包
+                                    </span>
+                                ) : null}
+                                <span className="truncate text-[13px] font-medium">
+                                    {activeSession?.title || translate("canvas.canvasAgent")}
+                                </span>
+                                <ChevronDown className="size-3.5 shrink-0 opacity-60" />
+                            </button>
+                        </Dropdown>
+                    ) : (
+                        <span className="truncate">{translate("canvas.canvasAgent")}</span>
+                    )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
                     {requestActive ? (
-                        <button type="button" className="grid size-7 place-items-center rounded-lg opacity-55 transition hover:opacity-100" onClick={onStop} title={isQueued ? translate("canvas.leaveQueue") : translate("canvas.stopGeneration")} aria-label={isQueued ? translate("canvas.leaveQueue") : translate("canvas.stopGeneration")}>
-                            <Square className="size-3.5" />
-                        </button>
+                        <span
+                            className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-normal"
+                            style={{ color: isStreaming ? "#22c55e" : "#f59e0b" }}
+                        >
+                            <span
+                                className="size-1.5 rounded-full animate-pulse"
+                                style={{ background: isStreaming ? "#22c55e" : "#f59e0b" }}
+                            />
+                            <span>{isStreaming ? "运行中" : "排队中"}</span>
+                        </span>
                     ) : null}
-                    <button
-                        type="button"
-                        className="grid size-7 place-items-center rounded-lg opacity-55 transition hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-25"
-                        onClick={handleNewSession}
-                        disabled={requestActive}
-                        title={translate("canvas.newConversation")}
-                        aria-label={translate("canvas.newConversation")}
-                    >
-                        <Plus className="size-4" />
-                    </button>
-                    <button type="button" className="grid size-7 place-items-center rounded-lg opacity-55 transition hover:opacity-100" onClick={onCollapse} title={translate("canvas.collapseCanvasAgent")} aria-label={translate("canvas.collapseCanvasAgent")}>
-                        <PanelRightClose className="size-4" />
-                    </button>
+                    <Tooltip title={translate("canvas.newConversation")}>
+                        <button
+                            type="button"
+                            className="grid size-7 place-items-center rounded-lg opacity-60 transition hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-25"
+                            onClick={handleNewSession}
+                            disabled={requestActive}
+                            aria-label={translate("canvas.newConversation")}
+                        >
+                            <MessageSquarePlus className="size-4" />
+                        </button>
+                    </Tooltip>
+                    <Tooltip title={translate("canvas.collapseCanvasAgent")}>
+                        <button
+                            type="button"
+                            className="grid size-7 place-items-center rounded-lg opacity-60 transition hover:opacity-100"
+                            onClick={onCollapse}
+                            aria-label={translate("canvas.collapseCanvasAgent")}
+                        >
+                            <PanelRightClose className="size-4" />
+                        </button>
+                    </Tooltip>
                 </div>
             </div>
 
             {/* 消息列表 */}
             <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-3">
                 <div className="flex flex-col gap-3">
-                    {messages.length === 0 ? (
+                    {staticMessages.length === 0 && !requestActive ? (
                         <div className="py-12 text-center text-sm" style={{ color: theme.node.placeholder }}>
                             {translate("canvas.sendAMessageToStartChatting")}</div>
                     ) : (
-                        messages.map((msg) => {
-                            const visibleText = msg.role === "assistant" ? stripAgentActionTokens(msg.text) : msg.text;
+                        staticMessages.map((msg) => {
+                            const baseText = msg.role === "assistant" ? stripAgentActionTokens(msg.text) : msg.text;
+                            const visibleText = msg.role === "system" && msg.meta && !baseText.includes(msg.meta)
+                                ? `${baseText}\n${msg.meta}`
+                                : baseText;
                             const choices = msg.id === actionableMessageId ? messageActionChoices(msg, modelConfigContinueMessageId) : [];
                             return (
-                            <div key={msg.id} className="space-y-1.5">
-                                {visibleText ? <ChatBubble role={msg.role as "user" | "assistant"} text={visibleText} theme={theme} onCopy={() => copyText(formatGroupedGenerationStyleMessage(visibleText, msg.generationStyles), translate("canvas.messageCopied"))} /> : null}
-                                {choices.length ? (
-                                    <ChoiceGroup
-                                        options={choices}
-                                        onReply={(value) => handleSend(value)}
-                                        onOpenModelSettings={() => {
-                                            setModelConfigContinueMessageId(null);
-                                            setModelSettingsMessageId(msg.id);
-                                            setModelSettingsOpen(true);
-                                        }}
-                                        onUpload={onUploadImage}
-                                        onUploadVideo={onUploadVideo}
-                                    />
-                                ) : null}
-                                {msg.generationStyles?.length ? <GenerationStyleChips styles={msg.generationStyles.map((style) => ({ ...style, coverUrl: "", category: "" }))} /> : null}
-                                {msg.references?.length ? <MessageReferences references={msg.references} theme={theme} /> : null}
-                            </div>
+                                <div key={msg.id} className="space-y-1.5">
+                                    {msg.role === "assistant" && msg.trace && (msg.trace.thinkings.length > 0 || msg.trace.steps.length > 0) ? (
+                                        <CanvasAgentThinkingRow thinkings={msg.trace.thinkings} steps={msg.trace.steps} />
+                                    ) : null}
+                                    {visibleText ? (
+                                        <ChatBubble
+                                            role={msg.role === "user" ? "user" : "assistant"}
+                                            text={visibleText}
+                                            references={msg.references}
+                                            nodes={nodes}
+                                            theme={theme}
+                                            assistantBubbleBg={assistantBubbleBg}
+                                            onCopy={() => copyText(formatGroupedGenerationStyleMessage(visibleText, msg.generationStyles), translate("canvas.messageCopied"))}
+                                        />
+                                    ) : null}
+                                    {msg.plan ? (
+                                        <div className="mr-8">
+                                            <CanvasAgentPlanTimeline plan={msg.plan} onFocusNode={onFocusNode} onRetryItem={onRetryBatchItem} />
+                                        </div>
+                                    ) : null}
+                                    {choices.length ? (
+                                        <ChoiceGroup
+                                            options={choices}
+                                            onReply={(value) => handleSend(value)}
+                                            onOpenModelSettings={() => {
+                                                setModelConfigContinueMessageId(null);
+                                                setModelSettingsMessageId(msg.id);
+                                                setModelSettingsOpen(true);
+                                            }}
+                                            onUpload={onUploadImage}
+                                            onUploadVideo={onUploadVideo}
+                                        />
+                                    ) : null}
+                                    {msg.generationStyles?.length ? <GenerationStyleChips styles={msg.generationStyles.map((style) => ({ ...style, coverUrl: "", category: "" }))} /> : null}
+                                    {msg.references?.length ? <MessageReferences references={msg.references} theme={theme} /> : null}
+                                </div>
                             );
                         })
                     )}
-                    {[...completedThinkings, ...(activeThinking ? [activeThinking] : [])]
-                        .filter((thinking) => thinking.text)
-                        .map((thinking) => (
-                            <ThinkingBlock
-                                key={thinking.id}
-                                block={thinking}
-                                streaming={activeThinking?.id === thinking.id}
-                                appearance={{
-                                    text: theme.node.text,
-                                    muted: theme.node.muted,
-                                    background: theme.toolbar.itemHover,
-                                    border: theme.toolbar.border,
-                                }}
-                            />
-                        ))}
                     {requestActive ? (
-                        <div className="text-xs" style={{ color: theme.node.muted }}>
-                            <span className="inline-block animate-pulse">● {isQueued ? translate("canvas.queued") : translate("canvas.generating")}</span>
+                        <div key={`live-${latestUserMessageId}`} className="space-y-1.5">
+                            <CanvasAgentThinkingRow active thinkings={liveThinkings} steps={activeSteps} />
+                            {liveReplyText ? (
+                                <StreamingReplyBubble
+                                    animated
+                                    text={liveReplyText}
+                                    thinking={false}
+                                    thinkingLabel={translate("chat.thinking")}
+                                    bubbleBackground={assistantBubbleBg}
+                                    bubbleTextColor={theme.node.text}
+                                    onHeightChange={scrollToBottom}
+                                />
+                            ) : null}
+                            {liveReplyMessage?.plan ? (
+                                <div className="mr-8">
+                                    <CanvasAgentPlanTimeline plan={liveReplyMessage.plan} onFocusNode={onFocusNode} onRetryItem={onRetryBatchItem} />
+                                </div>
+                            ) : null}
                         </div>
+                    ) : null}
+                    {pendingApproval && onResolveApproval ? (
+                        <section
+                            className="rounded-xl border p-3.5 text-xs"
+                            style={{
+                                borderColor: "color-mix(in srgb, #f59e0b 45%, transparent)",
+                                background: `color-mix(in srgb, #f59e0b 8%, ${theme.toolbar.panel})`,
+                                color: theme.node.text,
+                            }}
+                        >
+                            <div className="flex items-center gap-2 font-medium text-amber-500">
+                                <CircleAlert className="size-4 shrink-0" />
+                                <span>待审批操作 · {pendingApproval.name}</span>
+                            </div>
+                            <p className="mt-1.5 leading-5 opacity-90">{pendingApproval.summary}</p>
+                            <div className="mt-3 flex justify-end gap-2">
+                                <Button size="small" icon={<XCircle className="size-3.5" />} onClick={() => onResolveApproval(false)}>
+                                    拒绝
+                                </Button>
+                                <Button size="small" type="primary" icon={<CheckCircle2 className="size-3.5" />} onClick={() => onResolveApproval(true)}>
+                                    批准执行
+                                </Button>
+                            </div>
+                        </section>
                     ) : null}
                 </div>
             </div>
+
+            {/* 已排队消息条 */}
+            {queuedPrompts.length > 0 ? (
+                <div className="px-2 pt-2">
+                    <div
+                        className="space-y-1 rounded-xl border px-3 py-2 text-xs"
+                        style={{
+                            borderColor: theme.toolbar.border,
+                            background: `color-mix(in srgb, ${theme.node.text} 4%, ${theme.toolbar.panel})`,
+                            color: theme.node.muted,
+                        }}
+                    >
+                        <div className="text-[11px] font-medium opacity-80">已排队 {queuedPrompts.length} 条，当前任务完成后自动发送</div>
+                        {queuedPrompts.map((item) => (
+                            <div key={item.id} className="flex items-center justify-between gap-2">
+                                <span className="truncate" style={{ color: theme.node.text }}>{item.text}</span>
+                                {onRemoveQueuedPrompt ? (
+                                    <button
+                                        type="button"
+                                        onClick={() => onRemoveQueuedPrompt(item.id)}
+                                        className="shrink-0 opacity-60 hover:opacity-100"
+                                        aria-label="取消排队"
+                                    >
+                                        <X className="size-3.5" />
+                                    </button>
+                                ) : null}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
 
             {/* 输入框 */}
             <div className="shrink-0" style={{ borderTop: `1px solid ${theme.toolbar.border}` }}>
                 <AgentChatComposer
                     prompt={prompt}
                     sending={requestActive}
-                    placeholder={translate("canvas.typeAMessageEnterToSend")}
+                    placeholder="说说你的创作想法，@ 引用节点，/ 或 、 引用技能"
                     theme={theme}
                     onPromptChange={setPrompt}
                     onSubmit={() => handleSend(prompt)}
+                    onStop={onStop}
+                    onQueueSubmit={() => handleSend(prompt)}
                     styleOptions={styleCatalog.styles}
                     selectedStyles={selectedStyles}
                     styleLoading={styleCatalog.loading}
@@ -337,6 +577,7 @@ export function CanvasChatPanel({
                     onStyleRemove={(id) => setSelectedStyles((current) => current.filter((style) => style.id !== id))}
                     onStyleLimit={() => message.warning(translate("canvas.selectUpToStyles", { value0: MAX_GENERATION_STYLE_SELECTION_COUNT }))}
                     droppedNodes={droppedNodes}
+                    selectedNodes={selectedNodes}
                     nodes={nodes}
                     onDroppedNodeRemove={(nodeId) => {
                         setDroppedNodeIds((prev) => {
@@ -345,7 +586,16 @@ export function CanvasChatPanel({
                             return next;
                         });
                     }}
-                    left={<ModelPicker config={config} value={model} onChange={onModelChange} capability="text" className="h-8 max-w-full" placeholder={translate("canvas.selectTextModel")} onMissingConfig={onMissingConfig} />}
+                    approvalMode={approvalMode}
+                    onApprovalModeChange={onApprovalModeChange}
+                    agentMode={agentMode}
+                    onAgentModeChange={onAgentModeChange}
+                    skillOptions={skillOptions}
+                    selectedSkill={selectedSkill}
+                    onSkillSelect={onSkillSelect}
+                    contextUsagePercent={contextUsagePercent}
+                    contextUsage={computedContextUsageDetail}
+                    left={<ModelPicker config={config} value={model} onChange={onModelChange} capability="text" showChannel={false} className="h-7 min-w-0 max-w-[140px] px-2.5" placeholder={translate("canvas.selectTextModel")} onMissingConfig={onMissingConfig} />}
                 />
             </div>
             <CreationSettingsModal open={modelSettingsOpen} title={translate("canvas.modelSettings")} onClose={() => {
@@ -407,49 +657,167 @@ function MessageReferences({ references, theme }: { references: CanvasAssistantR
     );
 }
 
+function ReferenceKindIcon({ kind, className = "size-3.5 shrink-0" }: { kind?: string; className?: string }) {
+    const Icon = kind === "image"
+        ? ImageIcon
+        : kind === "video"
+          ? Video
+          : kind === "audio"
+            ? AudioLines
+            : kind === "storyboard"
+              ? Clapperboard
+              : kind === "directorDesk"
+                ? Box
+                : kind === "background"
+                  ? Boxes
+                  : FileText;
+    return <Icon className={className} aria-hidden="true" />;
+}
+
 function AssistantReferenceChip({ item, theme }: { item: CanvasAssistantReference; theme: CanvasTheme }) {
-    const translate = useTranslation();
-    const text = (item.text || item.title).replace(/\s+/g, " ").trim().slice(0, 1) || translate("canvas.text");
+    const [failedUrl, setFailedUrl] = useState<string | null>(null);
+    const showImage = Boolean(item.dataUrl) && item.type === "image" && failedUrl !== item.dataUrl;
     return (
-        <div className="inline-flex h-8 max-w-[150px] shrink-0 items-center gap-1.5 rounded-lg text-sm" style={{ color: theme.node.text }}>
-            {item.dataUrl ? (
-                <img src={item.dataUrl} alt="" className="size-8 rounded-lg object-cover" />
+        <div className="inline-flex h-8 max-w-[150px] shrink-0 items-center gap-1.5 rounded-lg text-sm" style={{ color: theme.node.text }} title={item.title}>
+            {showImage ? (
+                <img src={item.dataUrl} alt="" className="size-8 rounded-lg object-cover" onError={() => setFailedUrl(item.dataUrl || null)} />
             ) : (
-                <span className="grid size-8 place-items-center rounded-lg border text-sm font-medium" style={{ background: theme.node.panel, borderColor: theme.node.activeStroke }}>
-                    {text}
+                <span className="grid size-8 place-items-center rounded-lg border" style={{ background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.muted }}>
+                    <ReferenceKindIcon kind={item.type} className="size-4" />
                 </span>
             )}
         </div>
     );
 }
 
-function nodeToReference(node: CanvasNode): CanvasAssistantReference | null {
-    if (isImageNode(node) && node.content.source) {
-        return { id: node.id, type: node.kind, title: node.title, dataUrl: node.content.source, storageKey: node.content.storageKey, objectStorage: node.content.objectStorage };
+function nodeToReference(node: CanvasNode): CanvasAssistantReference {
+    if (isImageNode(node)) {
+        return { id: node.id, type: node.kind, title: node.title.trim() || "图片", dataUrl: node.content.source || undefined, storageKey: node.content.storageKey, objectStorage: node.content.objectStorage };
     }
-    if (isTextNode(node) && node.content.text) {
-        return { id: node.id, type: node.kind, title: node.title, text: node.content.text };
+    if (isTextNode(node)) {
+        return { id: node.id, type: node.kind, title: node.title.trim() || "文本", text: node.content.text };
     }
-    if (isVideoNode(node) && node.content.source) {
-        return { id: node.id, type: node.kind, title: node.title, text: node.generation.prompt || node.title };
+    if (isVideoNode(node)) {
+        return { id: node.id, type: node.kind, title: node.title.trim() || "视频", dataUrl: node.content.source || undefined, text: node.generation.prompt || node.title };
     }
-    return null;
+    return { id: node.id, type: node.kind, title: node.title.trim() || node.kind };
 }
 
-function ChatBubble({ role, text, theme, onCopy }: { role: "user" | "assistant"; text: string; theme: CanvasTheme; onCopy: () => void }) {
+type MentionVisual = {
+    label: string;
+    kind: string;
+    previewUrl?: string;
+};
+
+function inferKindFromMentionLabel(label: string): string {
+    if (/图片|图像|设定图|image/i.test(label)) return "image";
+    if (/视频|video/i.test(label)) return "video";
+    if (/音频|音乐|audio/i.test(label)) return "audio";
+    if (/分镜|storyboard/i.test(label)) return "storyboard";
+    if (/导演台|director/i.test(label)) return "directorDesk";
+    return "text";
+}
+
+function escapeMentionRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function InlineMentionChip({ mention }: { mention: MentionVisual }) {
+    const [failedUrl, setFailedUrl] = useState<string | null>(null);
+    const showPreview = Boolean(mention.previewUrl) && mention.kind === "image" && failedUrl !== mention.previewUrl;
+    return (
+        <span
+            className="mx-0.5 inline-flex items-center gap-1 rounded-md bg-white/20 px-1.5 py-0.5 text-[13px] font-medium leading-5 text-white align-baseline"
+            title={mention.label}
+        >
+            {showPreview ? (
+                <img
+                    src={mention.previewUrl}
+                    alt=""
+                    draggable={false}
+                    className="size-3.5 shrink-0 rounded-[3px] object-cover"
+                    onError={() => setFailedUrl(mention.previewUrl || null)}
+                />
+            ) : (
+                <ReferenceKindIcon kind={mention.kind} className="size-3.5 shrink-0 opacity-90" />
+            )}
+            <span>{`@${mention.label}`}</span>
+        </span>
+    );
+}
+
+/** 将画布用户消息里的 @节点引用 渲染为带节点类型图标或缩略图的行内芯片。 */
+function UserMentionContent({ text, references, nodes }: { text: string; references?: CanvasAssistantReference[]; nodes: CanvasNode[] }) {
+    const visualsByLabel = new Map<string, MentionVisual>();
+    for (const ref of references || []) {
+        const label = ref.title.trim();
+        if (label && !visualsByLabel.has(label)) {
+            visualsByLabel.set(label, { label, kind: ref.type, previewUrl: ref.dataUrl });
+        }
+    }
+    for (const node of nodes) {
+        const label = node.title.trim();
+        if (label && !visualsByLabel.has(label)) {
+            const previewUrl = isImageNode(node) || isVideoNode(node) ? node.content.source || undefined : undefined;
+            visualsByLabel.set(label, { label, kind: node.kind, previewUrl });
+        }
+    }
+
+    const knownLabels = [...visualsByLabel.keys()].sort((a, b) => b.length - a.length);
+    const fallbackLabels = ["图片节点", "视频节点", "文本节点", "音频节点", "分镜脚本", "图片", "图像", "视频", "文本", "音频", "分镜"];
+    const allLabels = [...new Set([...knownLabels, ...fallbackLabels])].sort((a, b) => b.length - a.length);
+    const pattern = new RegExp(`@(${allLabels.map(escapeMentionRegExp).join("|")})`, "g");
+
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    for (const match of text.matchAll(pattern)) {
+        const index = match.index ?? 0;
+        if (index > cursor) {
+            parts.push(text.slice(cursor, index));
+        }
+        const label = match[1];
+        const visual = visualsByLabel.get(label) || { label, kind: inferKindFromMentionLabel(label) };
+        parts.push(<InlineMentionChip key={`${label}-${index}`} mention={visual} />);
+        cursor = index + match[0].length;
+    }
+    if (!parts.length) {
+        return <span className="whitespace-pre-wrap">{text}</span>;
+    }
+    if (cursor < text.length) {
+        parts.push(text.slice(cursor));
+    }
+    return <span className="whitespace-pre-wrap">{parts}</span>;
+}
+
+function ChatBubble({
+    role,
+    text,
+    references,
+    nodes,
+    theme,
+    assistantBubbleBg,
+    onCopy,
+}: {
+    role: "user" | "assistant";
+    text: string;
+    references?: CanvasAssistantReference[];
+    nodes: CanvasNode[];
+    theme: CanvasTheme;
+    assistantBubbleBg: string;
+    onCopy: () => void;
+}) {
     const translate = useTranslation();
     const isUser = role === "user";
     return (
         <div className={`group flex items-start gap-1 ${isUser ? "justify-end" : "justify-start"}`}>
             <div
-                className={`max-w-[calc(100%_-_2rem)] cursor-text select-text rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed break-words ${isUser ? "rounded-br-md" : "rounded-bl-md"}`}
+                className={`max-w-[calc(100%_-_2rem)] cursor-text select-text text-sm break-words ${isUser ? "rounded-2xl rounded-br-md px-3.5 py-2.5 leading-relaxed" : "rounded-[20px] px-4 py-2.5 leading-6"}`}
                 style={{
-                    background: isUser ? "#2f80ff" : theme.node.fill,
+                    background: isUser ? "#2f80ff" : assistantBubbleBg,
                     color: isUser ? "#fff" : theme.node.text,
-                    border: isUser ? "none" : `1px solid ${theme.node.stroke}`,
                 }}
             >
-                {isUser ? <span className="whitespace-pre-wrap">{text}</span> : <AssistantMarkdownContent text={text} theme={theme} />}
+                {isUser ? <UserMentionContent text={text} references={references} nodes={nodes} /> : <AssistantMarkdownContent text={text} theme={theme} />}
             </div>
             <Tooltip title={translate("canvas.copyMessage")}>
                 <button
@@ -467,6 +835,7 @@ function ChatBubble({ role, text, theme, onCopy }: { role: "user" | "assistant";
 }
 
 function AssistantMarkdownContent({ text, theme }: { text: string; theme: CanvasTheme }) {
+    const markdownText = text.replace(/\r\n/g, "\n").replace(/\n/g, "  \n");
     return (
         <div className="min-w-0 text-left">
             <ReactMarkdown
@@ -534,7 +903,7 @@ function AssistantMarkdownContent({ text, theme }: { text: string; theme: Canvas
                     ul: ({ children }) => <ul className="my-2 list-disc pl-5">{children}</ul>,
                 }}
             >
-                {text}
+                {markdownText}
             </ReactMarkdown>
         </div>
     );

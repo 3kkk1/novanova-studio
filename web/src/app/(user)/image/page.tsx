@@ -1,5 +1,6 @@
 "use client";
 import { ShareResultButton } from "@/features/shared-work/components/share-result-button";
+import { WatermarkBadge } from "@/features/watermark/components/watermark-badge";
 import { useGenerationShareSources } from "@/features/shared-work/use-generation-share-sources";
 import { useInsufficientCreditsPrompt } from "@/features/credits/use-insufficient-credits-prompt";
 import { showInsufficientCredits } from "@/features/credits/insufficient-credits";
@@ -51,13 +52,14 @@ import type { RecentReferenceAsset } from "@/features/generation/lib/recent-refe
 import { imageReferenceLabel } from "@/features/generation/lib/image-reference-prompt";
 import { formatImageGenerationSettingsSummary } from "@/features/generation/lib/generation-settings-summary";
 import { loadImageLastUsedSettings, saveImageLastUsedSettings, type ImageLastUsedSettings } from "@/features/generation/lib/last-used-generation-settings";
+import { clearNewConversationDraft, loadNewConversationDraft, peekNewConversationDraft, sanitizeDraftReferences, saveNewConversationDraft } from "@/features/generation/lib/new-conversation-draft";
 import { formatGenerationStyleMessage } from "@/features/generation/lib/style-command";
 import { formatBytes } from "@/features/generation/lib/image-utils";
 import type { ReferenceImage } from "@/features/generation/types/image";
 import { PromptSelectDialog } from "@/features/prompts/components/prompt-select-dialog";
 import { ModelPicker } from "@/features/settings/components/model-picker";
 import { useConfigStore, useEffectiveConfig, type AiConfig } from "@/features/settings/stores/use-config-store";
-import { deleteStoredImages, resolveImageStorageInfo, resolveImageUrl, reuseOrUploadImage, uploadImage } from "@/features/storage/services/image-storage";
+import { resolveImageStorageInfo, resolveImageUrl, reuseOrUploadImage, uploadImage } from "@/features/storage/services/image-storage";
 import { downloadMedia } from "@/features/storage/services/media-download";
 import { createMediaDownloadFileName } from "@/features/storage/services/media-download-name";
 import { uploadRemoteObjectToStorage } from "@/features/storage/services/object-storage";
@@ -68,11 +70,12 @@ import { consumeHomepageCreationHandoff, peekHomepageCreationHandoff } from "@/f
 import { useSkillCreationHandoff } from "@/features/skill-market/hooks/use-skill-creation-handoff";
 import { consumeSkillCreationHandoff, peekSkillCreationHandoff, skillMarketKickoff } from "@/features/skill-market/lib/skill-creation-handoff";
 import { ASK_USER_MODEL_CONFIG, CONTINUE_AFTER_MODEL_CONFIG, MODEL_CONFIG_CONFIRMED_MESSAGE } from "@/features/skill-market/lib/skill-prompt-actions";
-import { clearResumedSkillConversation, readResumedSkillConversation, skillOptionFromSnapshot, writeResumedSkillConversation } from "@/features/skill-market/lib/skill-conversation-resume";
+import { clearResumedSkillConversation, skillOptionFromSnapshot, writeResumedSkillConversation } from "@/features/skill-market/lib/skill-conversation-resume";
 import { clearInitialPromptFromLocation, readInitialPromptFromLocation } from "@/shared/lib/initial-prompt";
 import type { ObjectStorageFile } from "@/shared/types/object-storage";
 import { useMediaUrl } from "@/shared/hooks/use-media-url";
-import { deleteGenerationLogs, getAgentSessionHistory, getAiTaskPollingIntervalMilliseconds, listGenerationStyles, listSkills, markGenerationLogViewed, renameGenerationLogTitle, type GenerationStyleSnapshot, type SkillOption } from "@/services/api/server";
+import { deleteGenerationLogs, getAgentSessionHistory, getAiTaskPollingIntervalMilliseconds, listGenerationStyles, listSkills, markGenerationLogViewed, renameGenerationLogTitle, waitAiTask, type GenerationStyleSnapshot, type SkillOption } from "@/services/api/server";
+import { RequeryFailedTaskButton } from "@/features/ai-task/requery-failed-task-button";
 
 type GeneratedImage = {
     id: string;
@@ -88,8 +91,10 @@ type GeneratedImage = {
 
 type GenerationResult = {
     id: string;
-    status: "pending" | "success" | "failed" | "canceled";
+    status: "pending" | "running" | "success" | "failed" | "canceled";
     taskId?: string;
+    canRequery?: boolean;
+    progress?: number;
     image?: GeneratedImage;
     error?: string;
 };
@@ -164,6 +169,7 @@ export default function ImagePage() {
     const [skillError, setSkillError] = useState<string | null>(null);
     const [references, setReferences] = useState<ReferenceImage[]>([]);
     const [uploadingReferenceIds, setUploadingReferenceIds] = useState<string[]>([]);
+    const newDraftHydratedRef = useRef(false);
     const { mode: creationMode, changeMode: changeCreationMode } = useCreationMode("image");
     const [skillMarketTaskActive, setSkillMarketTaskActive] = useState(false);
     const skillTaskLockedRef = useRef(false);
@@ -207,7 +213,6 @@ export default function ImagePage() {
     const skillHandoffStartedRef = useRef(false);
     const skillMarketEntryRef = useRef(false);
     if (skillHandoff || peekSkillCreationHandoff("image")) skillMarketEntryRef.current = true;
-    const skillResumeAppliedRef = useRef(false);
     const [homepageReady, setHomepageReady] = useState(false);
     const [focusInitialPrompt, setFocusInitialPrompt] = useState(false);
 
@@ -228,6 +233,21 @@ export default function ImagePage() {
         setFocusInitialPrompt(true);
         clearInitialPromptFromLocation();
     }, []);
+
+    useEffect(() => {
+        let active = true;
+        newDraftHydratedRef.current = false;
+        void loadNewConversationDraft("image", userId).then((draft) => {
+            if (!active) return;
+            newDraftHydratedRef.current = true;
+            if (!draft || activeIdRef.current || chatMessagesRef.current.length > 0 || homepageDraft || skillHandoff || initialPromptAppliedRef.current) return;
+            setPrompt(draft.prompt);
+            setReferences(draft.references);
+        });
+        return () => {
+            active = false;
+        };
+    }, [userId, homepageDraft, skillHandoff]);
 
     useEffect(() => {
         if (!homepageDraft) return;
@@ -359,6 +379,15 @@ export default function ImagePage() {
     const toolCallsRef = useRef(toolCalls);
     const chatMessagesRef = useRef(chatMessages);
 
+    useEffect(() => {
+        if (!newDraftHydratedRef.current) return;
+        if (activeId || chatMessages.length > 0 || homepageDraft || skillHandoff) return;
+        void saveNewConversationDraft("image", userId, {
+            prompt,
+            references: sanitizeDraftReferences(references, uploadingReferenceIds),
+        });
+    }, [activeId, chatMessages.length, prompt, references, uploadingReferenceIds, userId, homepageDraft, skillHandoff]);
+
     const { sessionId, isStreaming, isQueued, isStopping, sendMessage, cancelMessage, isSessionBusy, hasInflightWork, resetSession, restoreSession } = useAgentChatSSE({
         entrySource: "imagePage",
         creationSettings: agentCreationSettings,
@@ -455,20 +484,24 @@ export default function ImagePage() {
             });
         },
         onTaskComplete: (messageId, text, action) => {
-            // 将流式文本保存为持久消息
+            // 将流式文本保存为持久消息；若本轮工具阶段已保存规划文本，则保留不覆写，避免完成瞬间文案跳变。
             const streamed = streamingTextRef.current;
             setChatMessages((prev) => {
                 let next = finishRoundAgentActivities(prev, text || translate("image.completed"));
+                const lastUserIndex = next.findLastIndex((item) => item.role === "user");
+                const currentRoundAssistantIndex = next.findLastIndex((item, index) => index > lastUserIndex && item.role === "assistant");
                 if (streamed && streamed.text) {
-                    const assistantMessage = { id: streamed.messageId, role: "assistant" as const, text: streamed.text, ...(action ? { action } : {}) };
+                    const finalText = text && text.length >= streamed.text.length ? text : streamed.text;
+                    const assistantMessage = { id: streamed.messageId, role: "assistant" as const, text: finalText, ...(action ? { action } : {}) };
                     next = next.some((item) => item.id === streamed.messageId)
-                        ? next.map((item) => item.id === streamed.messageId ? { ...item, ...(action ? { action } : {}) } : item)
+                        ? next.map((item) => item.id === streamed.messageId ? { ...item, text: finalText, ...(action ? { action } : {}) } : item)
                         : [...next, assistantMessage];
+                } else if (currentRoundAssistantIndex >= 0) {
+                    if (action) {
+                        next = next.map((item, index) => index === currentRoundAssistantIndex ? { ...item, action } : item);
+                    }
                 } else if (text || action) {
-                    const lastMessage = next.at(-1);
-                    next = lastMessage?.role === "assistant" && lastMessage.text === text
-                        ? action ? next.map((item, index) => index === next.length - 1 ? { ...item, action } : item) : next
-                        : [...next, { id: messageId || nanoid(), role: "assistant" as const, text, ...(action ? { action } : {}) }];
+                    next = [...next, { id: messageId || nanoid(), role: "assistant" as const, text, ...(action ? { action } : {}) }];
                 }
                 chatMessagesRef.current = next;
                 return next;
@@ -600,39 +633,10 @@ export default function ImagePage() {
         setActiveId(sessionId);
     }, [sessionId]);
 
-    // 离开页面会卸载状态。记住正在使用的技能会话，回来后继续引导，而不是把回答当成新图片直接生成。
-    useEffect(() => {
-        if (skillResumeAppliedRef.current || skillHandoff || peekSkillCreationHandoff("image") || peekHomepageCreationHandoff("image")) return;
-        const resumed = readResumedSkillConversation("image");
-        if (!resumed) return;
-        skillResumeAppliedRef.current = true;
-        setSelectedSkill(resumed.skill);
-        changeCreationMode("agent");
-        activeIdRef.current = resumed.sessionId;
-        setActiveId(resumed.sessionId);
-        restoreSession(resumed.sessionId);
-    }, [skillHandoff, changeCreationMode, restoreSession]);
-
     useEffect(() => {
         let cancelled = false;
         void refreshConversations().then((nextConversations) => {
             if (cancelled || activeIdRef.current || hasInflightWork() || skillHandoff || peekSkillCreationHandoff("image")) return;
-            if (!peekHomepageCreationHandoff("image")) {
-                const ongoing = [...nextConversations].sort((left, right) => right.updatedAt - left.updatedAt).find((conversation) => {
-                    const latest = conversation.rounds.at(-1);
-                    return Boolean(latest?.skill?.id) && !latest?.results?.some((result) => result.status === "success" || result.status === "pending" || Boolean(result.image?.dataUrl));
-                });
-                const skill = skillOptionFromSnapshot(ongoing?.rounds.at(-1)?.skill);
-                if (ongoing && skill) {
-                    skillResumeAppliedRef.current = true;
-                    setSelectedSkill(skill);
-                    changeCreationMode("agent");
-                    activeIdRef.current = ongoing.id;
-                    setActiveId(ongoing.id);
-                    restoreSession(ongoing.id);
-                    return;
-                }
-            }
             const pendingConversation = findLatestPendingConversation(nextConversations, hasPendingImageConversation);
             if (!pendingConversation) return;
             activeIdRef.current = pendingConversation.id;
@@ -747,6 +751,7 @@ export default function ImagePage() {
         resetThinkings();
         clearModelConfigContinue();
 
+        const isNewConversation = !activeIdRef.current && chatMessagesRef.current.length === 0;
         // Add user message to chat
         setChatMessages((prev) => {
             const next = [...prev, { id: nanoid(), role: "user" as const, text, generationStyles: selectedStyles, skill: selectedSkill }];
@@ -760,6 +765,7 @@ export default function ImagePage() {
         const attachments = selectGenerationAttachments(text, currentAttachments, previousAttachments);
         await sendMessage(text, attachments.length ? attachments : undefined, agentCreationSettings);
 
+        if (isNewConversation) void clearNewConversationDraft("image", userId);
         setPrompt("");
         setReferences([]);
         setSelectedStyles([]);
@@ -839,14 +845,34 @@ export default function ImagePage() {
         setSelectedStyles([]);
     };
 
+    const resumeFailedResult = async (roundId: string, resultId: string, taskId: string) => {
+        const apply = (progress: number) => {
+            setConversations((current) => current.map((conversation) => ({
+                ...conversation,
+                rounds: conversation.rounds.map((round) => round.id !== roundId ? round : {
+                    ...round,
+                    results: round.results.map((result) => result.id !== resultId ? result : { ...result, status: "pending", progress, error: undefined, canRequery: false }),
+                }),
+            })));
+        };
+        apply(0);
+        try {
+            await waitAiTask(taskId, { onProgress: (task) => apply(task.progress || 0) });
+        } catch {
+            // 终态交给生成记录刷新回写。
+        }
+        await refreshConversations();
+    };
+
     const newConversation = () => {
+        const savedDraft = peekNewConversationDraft("image", userId);
         setActiveId(null);
         activeIdRef.current = null;
         historyRequestVersion.current += 1;
         setConversationHistory(null);
         setImageDraftSettingsModified(false);
-        setPrompt("");
-        setReferences([]);
+        setPrompt(savedDraft?.prompt || "");
+        setReferences(savedDraft?.references || []);
         setSelectedStyles([]);
         setSelectedSkill(null);
         setSkillMarketTaskActive(false);
@@ -872,8 +898,9 @@ export default function ImagePage() {
         if (conversation.rounds.length) return;
         setConversationHistory({ id: conversation.id, messages: [], loading: true, error: "" });
         try {
-            const messages = await getAgentSessionHistory(conversation.id);
+            const historyMessages = await getAgentSessionHistory(conversation.id);
             if (requestVersion !== historyRequestVersion.current || activeIdRef.current !== conversation.id) return;
+            const messages: ChatMessageItem[] = historyMessages.map(({ id, role, text }) => ({ id, role, text }));
             setConversationHistory({ id: conversation.id, messages, loading: false, error: "" });
         } catch (error) {
             if (requestVersion !== historyRequestVersion.current || activeIdRef.current !== conversation.id) return;
@@ -923,7 +950,7 @@ export default function ImagePage() {
         const imageKeys = conversations
             .filter((conversation) => selectedIds.includes(conversation.id))
             .flatMap((conversation) => conversation.rounds.flatMap((round) => round.results.flatMap((result) => (result.image?.storageKey ? [result.image.storageKey] : []))));
-        void Promise.all([deleteStoredImages(imageKeys), deleteGenerationLogs(selectedIds)]).then(refreshConversations);
+        void deleteGenerationLogs(selectedIds, imageKeys).then(refreshConversations);
         if (activeId && selectedIds.includes(activeId)) {
             setActiveId(null);
             activeIdRef.current = null;
@@ -988,7 +1015,7 @@ export default function ImagePage() {
         addAsset({
             kind: "image",
             title: translate("image.generationResult", { value0: index + 1 }),
-            coverUrl: image.dataUrl,
+            coverUrl: "",
             tags: [],
             source: "生图工作台",
             data: {
@@ -1084,7 +1111,7 @@ export default function ImagePage() {
         }
         const conversation = conversationsRef.current.find((item) => item.id === conversationId);
         const imageKeys = conversation?.rounds.flatMap((round) => round.results.flatMap((result) => (result.image?.storageKey ? [result.image.storageKey] : []))) || [];
-        await Promise.all([deleteStoredImages(imageKeys), deleteGenerationLogs([conversationId])]);
+        await deleteGenerationLogs([conversationId], imageKeys);
         if (activeIdRef.current === conversationId) {
             newConversation();
         }
@@ -1209,6 +1236,7 @@ export default function ImagePage() {
               onUploadObjectStorage: uploadResultToObjectStorage,
               onOpenDetail: openImageResultDetail,
               onRegenerate: regenerateRound,
+              onResumeFailed: resumeFailedResult,
               interactiveChoiceRoundId,
               onChoiceReply: (value) => void handleActionReply(value),
               onOpenModelSettings: beginModelConfigAdjustment,
@@ -1561,6 +1589,7 @@ function buildImageThreadSections(
         onUploadObjectStorage: (image: GeneratedImage, index: number) => void;
         onOpenDetail: (image: GeneratedImage, index: number, round: Round) => void;
         onRegenerate: (round: Round) => Promise<void>;
+        onResumeFailed: (roundId: string, resultId: string, taskId: string) => Promise<void>;
         interactiveChoiceRoundId?: string;
         onChoiceReply: (value: string) => void;
         onOpenModelSettings: (roundId: string) => void;
@@ -1636,6 +1665,7 @@ function buildImageThreadSections(
                                 key={result.id}
                                 image={result.image}
                                 index={index}
+                                aspectRatioHint={round.config.size}
                                 uploadingObjectStorage={handlers.uploadingObjectStorageId === result.image.id}
                                 onEdit={handlers.onEdit}
                                 onDownload={handlers.onDownload}
@@ -1645,9 +1675,9 @@ function buildImageThreadSections(
                                 onRegenerate={() => void handlers.onRegenerate(round)}
                             />
                         ) : result.status === "failed" || result.status === "canceled" ? (
-                            <FailedCard key={result.id} error={result.error || translate("image.generationFailed")} canceled={result.status === "canceled"} />
-                        ) : result.status === "pending" ? (
-                            <ImageGeneratingCard key={result.id} size={round.config.size} />
+                            <FailedCard key={result.id} error={result.error || translate("image.generationFailed")} canceled={result.status === "canceled"} taskId={result.taskId || round.taskId} canRequery={result.canRequery} onRestarted={(task) => void handlers.onResumeFailed(round.id, result.id, task.id)} />
+                        ) : result.status === "pending" || result.status === "running" ? (
+                            <ImageGeneratingCard key={result.id} size={round.config.size} progress={result.progress} />
                         ) : (
                             <FailedCard key={result.id} error={translate("generation.imageTaskCompletedWithoutImages")} />
                         ),
@@ -1784,6 +1814,7 @@ function formatThreadSectionLabel(value: number): string {
 function ResultCard({
     image,
     index,
+    aspectRatioHint,
     uploadingObjectStorage,
     onEdit,
     onDownload,
@@ -1794,6 +1825,8 @@ function ResultCard({
 }: {
     image: GeneratedImage;
     index: number;
+    /** 轮次配置的宽高比（如 9:16）：历史记录没存图片尺寸时用它预留位置，避免先撑满再缩回 */
+    aspectRatioHint?: string;
     uploadingObjectStorage: boolean;
     onEdit: (image: GeneratedImage, index: number) => void;
     onDownload: (image: GeneratedImage, index: number) => void;
@@ -1814,13 +1847,17 @@ function ResultCard({
         media.onError();
         preview.onError();
     };
-    const displayWidth = image.width > 0 ? image.width : loadedMeta.width;
-    const displayHeight = image.height > 0 ? image.height : loadedMeta.height;
+    const displayWidth = positiveImageSize(image.width) || positiveImageSize(loadedMeta.width);
+    const displayHeight = positiveImageSize(image.height) || positiveImageSize(loadedMeta.height);
     const displayBytes = image.bytes > 0 ? image.bytes : loadedMeta.bytes;
     const hasSize = displayWidth > 0 && displayHeight > 0;
     const hasBytes = displayBytes > 0;
-    const previewAspectRatio = hasSize ? `${displayWidth}/${displayHeight}` : "1 / 1";
-    const previewWidth = buildImagePreviewWidth(displayWidth, displayHeight);
+    // 尺寸未知时按轮次比例占位，卡片首屏就是最终大小；仍未取到比例才退回正方形。
+    const sizeHint = hasSize ? null : parseAspectRatioSize(aspectRatioHint);
+    const layoutWidth = hasSize ? displayWidth : sizeHint?.width ?? 0;
+    const layoutHeight = hasSize ? displayHeight : sizeHint?.height ?? 0;
+    const previewAspectRatio = layoutWidth > 0 && layoutHeight > 0 ? `${layoutWidth}/${layoutHeight}` : "1 / 1";
+    const previewWidth = buildImagePreviewWidth(layoutWidth, layoutHeight);
 
     useEffect(() => {
         let cancelled = false;
@@ -1870,6 +1907,7 @@ function ResultCard({
                     <Image src={displaySrc} fallback={MEDIA_FALLBACK_IMAGE} alt={translate("image.result", { value0: index + 1 })} style={{ display: "block", width: "100%", height: "100%", objectFit: "contain" }} onError={media.onError} />
                 )}
                 <div className="absolute left-2 top-2 rounded-full bg-black/60 px-2.5 py-0.5 text-xs font-medium text-white">#{index + 1}</div>
+                <WatermarkBadge />
             </div>
             <div className="space-y-2.5 border-t border-[var(--studio-line)] px-3 py-2.5">
                 <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-xs text-[var(--studio-muted)]">
@@ -1910,11 +1948,25 @@ function ResultCard({
 }
 
 function buildImagePreviewWidth(width: number, height: number): number {
-    if (width <= 0 || height <= 0) {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
         return IMAGE_PREVIEW_BASE_HEIGHT;
     }
     const ratio = width / height;
     return Math.round(Math.min(IMAGE_PREVIEW_MAX_WIDTH, Math.max(IMAGE_PREVIEW_MIN_WIDTH, IMAGE_PREVIEW_BASE_HEIGHT * ratio)));
+}
+
+/** 历史记录只存图片地址，尺寸字段可能缺失，统一归一成有限正数再参与布局。 */
+function positiveImageSize(value: number | undefined): number {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** 把轮次配置的 "9:16" 这类比例转成可参与布局的宽高，非法或缺失时返回 null。 */
+function parseAspectRatioSize(value: string | undefined): { width: number; height: number } | null {
+    const match = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(value?.trim() || "");
+    if (!match) return null;
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    return width > 0 && height > 0 ? { width, height } : null;
 }
 
 async function readImageContentLength(url: string): Promise<number> {
@@ -1927,7 +1979,7 @@ async function readImageContentLength(url: string): Promise<number> {
     }
 }
 
-function FailedCard({ error, canceled }: { error: string; canceled?: boolean }) {
+function FailedCard({ error, canceled, taskId, canRequery, onRestarted }: { error: string; canceled?: boolean; taskId?: string; canRequery?: boolean; onRestarted?: (task: { id: string }) => void }) {
     const translate = useTranslation();
     return (
         <div className="w-full overflow-hidden rounded-xl border border-red-300/40 bg-red-500/10 sm:w-[240px]">
@@ -1936,6 +1988,7 @@ function FailedCard({ error, canceled }: { error: string; canceled?: boolean }) 
                 <Typography.Paragraph ellipsis={{ rows: 3 }} className="!mb-0 !text-xs !text-red-400">
                     {error}
                 </Typography.Paragraph>
+                {canceled ? null : <RequeryFailedTaskButton taskId={taskId} canRequery={canRequery} onRestarted={onRestarted} />}
             </div>
         </div>
     );

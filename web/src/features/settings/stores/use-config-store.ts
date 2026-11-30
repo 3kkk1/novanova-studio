@@ -9,7 +9,7 @@ import { nanoid } from "nanoid";
 import { useMemo } from "react";
 import { create } from "zustand";
 
-import { listChannels, listModelConfigs, listObjectStorages, listServerAiModels, type ServerAiModelList, type ServerModelConfig } from "@/services/api/server";
+import { listChannels, listModelConfigs, listObjectStorages, listServerAiModels, type ModelSuccessRateStats, type ServerAiModelList, type ServerModelConfig } from "@/services/api/server";
 import { useUserStore } from "@/features/auth/stores/use-user-store";
 import type { ObjectStorageConfig } from "@/shared/types/object-storage";
 
@@ -18,7 +18,7 @@ import { cloneImageSizeMappings } from "@/features/generation/lib/image-size-map
 import type { ImageResolution } from "@/features/generation/lib/image-size-mappings";
 import { refreshModelConfigurationSnapshot } from "../lib/model-configuration-refresh";
 
-export type ApiCallFormat = "openai" | "newapi" | "evolink" | "gemini" | "agnes" | "anthropic" | "seedance" | "minimax" | "custom";
+export type ApiCallFormat = "openai" | "nana" | "newapi" | "evolink" | "gemini" | "agnes" | "anthropic" | "seedance" | "minimax" | "custom";
 export type ModelCapability = "image" | "video" | "text";
 export type ModelCreditUnit = "generation" | "second";
 export type VideoGenerationMode = "text-to-video" | "image-to-video" | "reference-to-video" | "first-last-frame-to-video";
@@ -26,7 +26,10 @@ export type VideoResolution = "auto" | "480p" | "720p" | "768p" | "1080p" | "108
 export type VideoBillingConfiguration = {
     billingUnit: ModelCreditUnit;
     minimumDurationSeconds: number;
+    maximumDurationSeconds?: number | null;
     modePrices: Partial<Record<VideoGenerationMode, Partial<Record<VideoResolution, CreditAmount>>>>;
+    /** 全能参考模式下有视频输入时的分辨率单价表；未配置档位时沿用 modePrices["reference-to-video"] 的无视频输入价格。 */
+    referenceVideoInputPrices?: Partial<Record<VideoResolution, CreditAmount>>;
 };
 /** 图片模型按 1K、2K、4K 清晰度配置的积分单价，空表示沿用模型单价。 */
 export type ImageBillingConfiguration = {
@@ -41,6 +44,8 @@ export type VideoGenerationConstraints = {
     supportedAspectRatios?: string[];
     maximumVideoCount?: number | null;
     maximumAudioCount?: number | null;
+    /** 生成音频：switchable 可开关（请求模板要写 {{generateAudio}}）、always 固定有声、none 不能出声，不填按模型默认。 */
+    audioOutput?: "switchable" | "always" | "none" | null;
 };
 /** 自定义模型单能力/模式分组配置。 */
 export type CustomModelGroupConfig = {
@@ -98,6 +103,7 @@ export type ModelChannel = {
     apiKey: string;
     apiFormat: ApiCallFormat;
     models: string[];
+    modelGroups?: Record<string, string[]>;
 };
 
 export type AiConfig = {
@@ -114,6 +120,8 @@ export type AiConfig = {
     videoSeconds: string;
     vquality: string;
     videoWatermark: string;
+    /** 视频生成音频（"true" / "false"），只有能开关声音的模型才生效。 */
+    videoAudio: string;
     videoGenerationMode: VideoGenerationMode;
     systemPrompt: string;
     models: string[];
@@ -125,6 +133,8 @@ export type AiConfig = {
     videoModelBillingConfigurations: VideoModelBillingConfiguration[];
     modelDisplayNames: Record<string, string>;
     modelIcons: Record<string, string>;
+    modelDescriptions: Record<string, string>;
+    modelSuccessRateStats?: Record<string, ModelSuccessRateStats>;
     quality: string;
     imageResolution: string;
     size: string;
@@ -154,6 +164,7 @@ type ConfigStore = {
     isAiConfigReady: (config: AiConfig, model: string) => boolean;
     refreshChannels: () => Promise<void>;
     refreshModelConfiguration: () => Promise<void>;
+    refreshModelSuccessRates: () => Promise<void>;
     refreshObjectStorages: () => Promise<void>;
 };
 
@@ -179,6 +190,7 @@ export const defaultConfig: AiConfig = {
     videoSeconds: "5",
     vquality: "720p",
     videoWatermark: "false",
+    videoAudio: "true",
     videoGenerationMode: "text-to-video",
     systemPrompt: "",
     models: [],
@@ -190,6 +202,8 @@ export const defaultConfig: AiConfig = {
     videoModelBillingConfigurations: [],
     modelDisplayNames: {},
     modelIcons: {},
+    modelDescriptions: {},
+    modelSuccessRateStats: {},
     quality: "medium",
     imageResolution: "2K",
     size: "1:1",
@@ -208,6 +222,11 @@ const defaultObjectStorage: ObjectStorageConfig = createObjectStorageConfig({
 const MAX_HYDRATE_CONFIG_RETRY_ATTEMPTS = 5;
 const HYDRATE_CONFIG_RETRY_DELAY_MS = 2000;
 let hydrateConfigRetryAttempts = 0;
+
+/** 展开模型选择器时静默刷新成功率的最小间隔，与服务端 30 秒缓存窗口对齐。 */
+const MODEL_STATS_REFRESH_THROTTLE_MS = 30_000;
+let lastModelStatsRefreshAt = 0;
+let pendingModelStatsRefresh: Promise<void> | null = null;
 
 export const useConfigStore = create<ConfigStore>()((set, get) => ({
     hydrated: false,
@@ -337,6 +356,7 @@ export const useConfigStore = create<ConfigStore>()((set, get) => ({
     },
     refreshModelConfiguration: () =>
         refreshModelConfigurationSnapshot(listChannels, listModelConfigs, (channels, modelConfigurations) => {
+            lastModelStatsRefreshAt = Date.now();
             set((state) => {
                 const normalizedChannels = normalizeChannels(channels);
                 return {
@@ -346,6 +366,47 @@ export const useConfigStore = create<ConfigStore>()((set, get) => ({
                 };
             });
         }).then(async () => { if (useTeamStore.getState().team) set({ config: configFromServerModels(await listServerAiModels()) }); }),
+    refreshModelSuccessRates: async () => {
+        const user = useUserStore.getState().user;
+        if (!user || !get().hydrated) return;
+        const now = Date.now();
+        if (pendingModelStatsRefresh) return pendingModelStatsRefresh;
+        if (now - lastModelStatsRefreshAt < MODEL_STATS_REFRESH_THROTTLE_MS) return;
+        lastModelStatsRefreshAt = now;
+        // 仅刷新模型成功率映射，避免覆盖用户当前已选模型与生成参数。
+        const task = (async () => {
+            try {
+                if (!canManageCurrentSpace() || useTeamStore.getState().team) {
+                    const modelList = await listServerAiModels();
+                    const statsMap = Object.fromEntries(
+                        (modelList.models || [])
+                            .filter((model) => model.successRateStats && model.successRateStats.totalCount > 0)
+                            .map((model) => [model.value, model.successRateStats!]),
+                    );
+                    set((state) => ({ config: { ...state.config, modelSuccessRateStats: statsMap } }));
+                    return;
+                }
+                const modelResult = await listModelConfigs();
+                const modelConfigs = (modelResult.modelConfigs || []).map(normalizeServerModelConfig);
+                const statsMap = Object.fromEntries(
+                    modelConfigs
+                        .filter((item) => item.successRateStats && item.successRateStats.totalCount > 0)
+                        .map((item) => [`${item.channelId}${CHANNEL_MODEL_SEPARATOR}${item.modelName}`, item.successRateStats!]),
+                );
+                set((state) => ({ config: { ...state.config, modelSuccessRateStats: statsMap } }));
+            } catch {
+                // 静默刷新失败不打断用户选择模型
+            }
+        })();
+        pendingModelStatsRefresh = task;
+        try {
+            await task;
+        } finally {
+            if (pendingModelStatsRefresh === task) {
+                pendingModelStatsRefresh = null;
+            }
+        }
+    },
     refreshObjectStorages: async () => {
         const data = await listObjectStorages();
         const objectStorages = normalizeObjectStorages(data.objectStorages);
@@ -372,6 +433,7 @@ export function buildApiUrl(baseUrl: string, path: string) {
 }
 
 export function defaultBaseUrlForApiFormat(apiFormat: ApiCallFormat) {
+    if (apiFormat === "nana") return "https://api.novanovastudio.cn/v1";
     if (apiFormat === "newapi") return "";
     if (apiFormat === "evolink") return "https://api.evolink.ai/v1";
     if (apiFormat === "gemini") return "https://generativelanguage.googleapis.com/v1beta";
@@ -383,6 +445,18 @@ export function defaultBaseUrlForApiFormat(apiFormat: ApiCallFormat) {
     return "https://api.openai.com/v1";
 }
 
+function normalizeModelGroups(input?: Record<string, string[]>): Record<string, string[]> {
+    if (!input) return {};
+    const result: Record<string, string[]> = {};
+    for (const [modelName, groups] of Object.entries(input)) {
+        const key = modelName.trim();
+        if (!key || !Array.isArray(groups)) continue;
+        const normalized = uniqueText(groups);
+        if (normalized.length) result[key] = normalized;
+    }
+    return result;
+}
+
 export function createModelChannel(input: Partial<ModelChannel> = {}): ModelChannel {
     const apiFormat = normalizeApiFormat(input.apiFormat);
     return {
@@ -392,6 +466,7 @@ export function createModelChannel(input: Partial<ModelChannel> = {}): ModelChan
         apiKey: input.apiKey ?? "",
         apiFormat,
         models: uniqueText(input.models || []),
+        modelGroups: normalizeModelGroups(input.modelGroups),
     };
 }
 
@@ -438,12 +513,40 @@ export function modelOptionChannel(config: AiConfig, model: string) {
     return parsed ? config.channels.find((channel) => channel.id === parsed.channelId) : undefined;
 }
 
+const MODEL_NAME_COLLATOR = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+
+/** 按自然字典序比较模型或渠道名称（忽略大小写，数字分段按数值比较）。 */
+export function compareModelNames(first: string, second: string): number {
+    const normalizedFirst = first.trim();
+    const normalizedSecond = second.trim();
+    return MODEL_NAME_COLLATOR.compare(normalizedFirst, normalizedSecond) || normalizedFirst.localeCompare(normalizedSecond);
+}
+
+/** 按展示名称、真实模型名、渠道名称及完整值比较模型选项，保证同名及同系列模型排列在一起。 */
+export function compareModelOptions(config: Pick<AiConfig, "channels" | "modelDisplayNames">, first: string, second: string): number {
+    const firstValue = first.trim();
+    const secondValue = second.trim();
+    const firstDisplayName = config.modelDisplayNames?.[firstValue] || modelOptionName(firstValue);
+    const secondDisplayName = config.modelDisplayNames?.[secondValue] || modelOptionName(secondValue);
+    return (
+        compareModelNames(firstDisplayName, secondDisplayName)
+        || compareModelNames(modelOptionName(firstValue), modelOptionName(secondValue))
+        || compareModelNames(modelOptionChannel(config as AiConfig, firstValue)?.name || "", modelOptionChannel(config as AiConfig, secondValue)?.name || "")
+        || compareModelNames(firstValue, secondValue)
+    );
+}
+
+/** 对模型选项列表去重并按模型名称自然排序。 */
+export function sortModelOptions(models: string[], config: Pick<AiConfig, "channels" | "modelDisplayNames">): string[] {
+    return uniqueText(models).sort((first, second) => compareModelOptions(config, first, second));
+}
+
 export function modelOptionsFromChannels(channels: ModelChannel[]) {
     return uniqueText(channels.flatMap((channel) => channel.models.map((model) => `${channel.id}${CHANNEL_MODEL_SEPARATOR}${model}`)));
 }
 
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
-    return uniqueText(capability ? capabilityModels(config, capability) : config.models);
+    return sortModelOptions(capability ? capabilityModels(config, capability) : config.models, config);
 }
 
 export function resolveModelRequestConfig(config: AiConfig, model: string): AiConfig {
@@ -471,13 +574,14 @@ function normalizeConfig(config: Partial<AiConfig> = {}): AiConfig {
         channels,
         models,
     };
-    next.imageModels = normalizeCapabilityList(next.imageModels, models, channels);
-    next.videoModels = normalizeCapabilityList(next.videoModels, models, channels);
-    next.textModels = normalizeCapabilityList(next.textModels, models, channels);
+    next.models = sortModelOptions(models, next);
+    next.imageModels = sortModelOptions(normalizeCapabilityList(next.imageModels, next.models, channels), next);
+    next.videoModels = sortModelOptions(normalizeCapabilityList(next.videoModels, next.models, channels), next);
+    next.textModels = sortModelOptions(normalizeCapabilityList(next.textModels, next.models, channels), next);
     next.imageModel = normalizeSelectedModel(next.imageModel, next.imageModels, channels);
     next.videoModel = normalizeSelectedModel(next.videoModel, next.videoModels, channels);
     next.textModel = normalizeSelectedModel(next.textModel, next.textModels, channels);
-    next.model = normalizeSelectedModel(next.model, models, channels) || next.imageModel || next.textModel || next.videoModel;
+    next.model = normalizeSelectedModel(next.model, next.models, channels) || next.imageModel || next.textModel || next.videoModel;
     next.agentModel = normalizeSelectedModel(next.agentModel, next.textModels, channels) || next.textModel;
     next.baseUrl = next.baseUrl || channels[0]?.baseUrl || "";
     next.apiKey = next.apiKey || channels[0]?.apiKey || "";
@@ -529,6 +633,16 @@ export function configFromModelConfigs(channels: ModelChannel[], modelConfigs: S
             modelConfigs
                 .filter((item) => item.modelIcon)
                 .map((item) => [`${item.channelId}${CHANNEL_MODEL_SEPARATOR}${item.modelName}`, item.modelIcon!]),
+        ),
+        modelDescriptions: Object.fromEntries(
+            modelConfigs
+                .filter((item) => item.description?.trim())
+                .map((item) => [`${item.channelId}${CHANNEL_MODEL_SEPARATOR}${item.modelName}`, item.description!.trim()]),
+        ),
+        modelSuccessRateStats: Object.fromEntries(
+            modelConfigs
+                .filter((item) => item.successRateStats && item.successRateStats.totalCount > 0)
+                .map((item) => [`${item.channelId}${CHANNEL_MODEL_SEPARATOR}${item.modelName}`, item.successRateStats!]),
         ),
         modelCosts: modelConfigs.map((item) => ({
             model: `${item.channelId}${CHANNEL_MODEL_SEPARATOR}${item.modelName}`,
@@ -597,6 +711,16 @@ function configFromServerModels(modelList: ServerAiModelList | null) {
                 .filter((model) => model.icon)
                 .map((model) => [model.value, model.icon!]),
         ),
+        modelDescriptions: Object.fromEntries(
+            models
+                .filter((model) => model.description?.trim())
+                .map((model) => [model.value, model.description!.trim()]),
+        ),
+        modelSuccessRateStats: Object.fromEntries(
+            models
+                .filter((model) => model.successRateStats && model.successRateStats.totalCount > 0)
+                .map((model) => [model.value, model.successRateStats!]),
+        ),
     });
 }
 
@@ -663,7 +787,7 @@ function parseModelOption(value: string) {
 }
 
 function normalizeApiFormat(value: unknown): ApiCallFormat {
-    if (value === "newapi" || value === "evolink" || value === "gemini" || value === "agnes" || value === "anthropic" || value === "seedance" || value === "minimax" || value === "custom") return value;
+    if (value === "nana" || value === "newapi" || value === "evolink" || value === "gemini" || value === "agnes" || value === "anthropic" || value === "seedance" || value === "minimax" || value === "custom") return value;
     return "openai";
 }
 

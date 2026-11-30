@@ -199,7 +199,8 @@ public class WholeBookAdaptationRunner {
             Map<String, Object> input = new LinkedHashMap<>();
             input.put("requestType", "strategy");
             input.put("instruction", "归纳全书故事阶段与主线，给出建议集数与压缩取舍。"
-                    + "arcs 的 sourceKeys 必须精确取自输入的 sources.key；每个来源至少被一个阶段引用，不得遗漏或编造；"
+                    + "arcs 必须对输入的 sources 做严格顺序切分：arcs 数量不超过 " + sourceKeys.size()
+                    + "（只有 1 个来源时只输出 1 个阶段），每个 sources.key 必须且只能出现一次，依次拼接与输入顺序完全一致，不得重复、遗漏、编造或打乱顺序；"
                     + "recommendedEpisodes 是建议集数，最终集数由用户确认。");
             input.put("context", context);
             return scriptAgentService.callWholeBookUnit(job.userId(), operationId, job.modelValue(),
@@ -289,21 +290,23 @@ public class WholeBookAdaptationRunner {
             case "overview" -> {
                 WholeBookAdaptationDtos.Options options = job.settings()
                         .toJavaObject(WholeBookAdaptationDtos.Options.class);
+                int totalEpisodeCount = Math.max(1, workflow.slots().size());
+                int totalDurationSeconds = Math.min(864000, totalEpisodeCount * options.episodeDurationSeconds());
                 String instruction = "根据全书策略与素材摘要生成故事概览，覆盖全书主线、人物成长与结局；"
                         + "contentType、targetEpisodeCount、targetDurationSeconds 由服务端设定，保持与输入一致。";
                 return scriptAgentService.callWholeBookUnit(job.userId(), unit.key(), job.modelValue(),
                                 draftInput("overview", "overview", instruction, planningContext(job, workflow,
                                         Map.of("sources", sources,
                                                 "contentType", options.format(),
-                                                "targetEpisodeCount", workflow.slots().size(),
-                                                "targetDurationSeconds", options.episodeDurationSeconds()))),
+                                                "targetEpisodeCount", totalEpisodeCount,
+                                                "targetDurationSeconds", totalDurationSeconds))),
                                 ScriptDtos.GeneratedOverviewDraft.class)
                         .flatMap(generated -> {
                             JSONObject data = JSON.parseObject(JSON.toJSONString(generated.draftData()));
-                            // 改编形式与目标集数由用户设置决定，模型不需要也不应该改写。
+                            // 改编形式、目标集数与全剧总时长由用户设置决定，模型不需要也不应该改写。
                             data.put("contentType", options.format());
-                            data.put("targetEpisodeCount", Math.max(1, workflow.slots().size()));
-                            data.put("targetDurationSeconds", options.episodeDurationSeconds());
+                            data.put("targetEpisodeCount", totalEpisodeCount);
+                            data.put("targetDurationSeconds", totalDurationSeconds);
                             return saveDraft(job, workflow, unit, "overview", "overview", instruction, data, true);
                         });
             }

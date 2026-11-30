@@ -15,6 +15,7 @@ import com.novanovastudio.ai.AiTaskExecutionContext;
 import com.novanovastudio.ai.AiTaskParameterReader;
 import com.novanovastudio.ai.AiTaskPollingSupport;
 import com.novanovastudio.ai.AiTaskTypes;
+import com.novanovastudio.ai.VideoAudioSupport;
 import com.novanovastudio.common.BusinessException;
 import com.novanovastudio.common.ErrorCode;
 import com.novanovastudio.config.NovanovaProperties;
@@ -50,8 +51,6 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
     private static final String IMAGE_GENERATION_PATH = "/images/generations";
     /** Evolink任务查询接口前缀。 */
     private static final String TASK_PATH_PREFIX = "/tasks/";
-    /** 最大轮询次数。 */
-    private static final int MAXIMUM_POLLING_ATTEMPTS = 120;
     /** 单张图片转存超时，慢速CDN下载超过该时长就退化为登记远程地址。 */
     private static final Duration IMAGE_TRANSFER_TIMEOUT = Duration.ofSeconds(150);
     /** 登记远程图片地址超时。 */
@@ -98,6 +97,12 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
         if (!AiTaskTypes.VIDEO.equals(context.task().getTaskType())) {
             return Mono.error(new BusinessException(ErrorCode.BUSINESS_ERROR, SystemMessage.of("business.evolinkSupportsImageAndVideoTasksOnly")));
         }
+        String existingProviderTaskId = context.existingProviderTaskId();
+        if (StringUtils.hasText(existingProviderTaskId)) {
+            log.info("Evolink视频任务恢复轮询: taskId={}, providerTaskId={}", context.task().getId(), existingProviderTaskId);
+            return pollTask(context, existingProviderTaskId)
+                    .flatMap(finished -> storeResult(context, existingProviderTaskId, finished));
+        }
         List<AiTaskDtos.AiTaskMediaReference> imageReferences = AiTaskParameterReader.safeReferences(context.request().references());
         List<AiTaskDtos.AiTaskMediaReference> videoReferences = AiTaskParameterReader.safeReferences(context.request().videoReferences());
         if (imageReferences.size() > 9 || videoReferences.size() > 3) {
@@ -139,7 +144,14 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
         payload.put("duration", parameterInt(context, "seconds", 5));
         payload.put("quality", normalizeQuality(parameterText(context, "resolution", "720p")));
         payload.put("aspect_ratio", normalizeAspectRatio(parameterText(context, "size", "adaptive")));
-        payload.put("generate_audio", true);
+        // 生成音频：Seedance 系列按开关（没传仍是 true，与原来一致）；MiniMax H3 参数表 additionalProperties=false、没有声音字段，不写；
+        // 其它文档外模型保持原来写死的 true。
+        String audioOutput = VideoAudioSupport.output("evolink", context.model());
+        if (VideoAudioSupport.SWITCHABLE.equals(audioOutput)) {
+            payload.put("generate_audio", !Boolean.FALSE.equals(VideoAudioSupport.requested(context.request().parameters())));
+        } else if (VideoAudioSupport.UNKNOWN.equals(audioOutput)) {
+            payload.put("generate_audio", true);
+        }
         payload.put("content_filter", true);
         log.info("创建Evolink视频任务: taskId={}, model={}, audioCount={}", context.task().getId(), context.model(), audioUrls.size());
         return aiHttpClient.sendJsonRequest(context.channel(), "POST", VIDEO_GENERATION_PATH, AiRequestBodySupport.mergeCustomBodyParameters(payload, context.customBodyParameters()))
@@ -149,7 +161,8 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
                     if (!StringUtils.hasText(providerTaskId)) {
                         return Mono.error(new BusinessException(ErrorCode.THIRD_PARTY_CALL_ERROR, SystemMessage.of("business.evolinkReturnedNoTaskID")));
                     }
-                    return context.updateRunningProgress(10)
+                    return context.recordProviderTaskId(providerTaskId)
+                            .then(context.updateRunningProgress(10))
                             .then(pollTask(context, providerTaskId))
                             .flatMap(finished -> storeResult(context, providerTaskId, finished));
                 });
@@ -164,14 +177,16 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
      */
     private Mono<JSONObject> pollTask(AiTaskExecutionContext context, String providerTaskId) {
         Duration pollingInterval = AiTaskPollingSupport.pollingInterval(properties);
-        return Flux.range(0, MAXIMUM_POLLING_ATTEMPTS)
+        int maxAttempts = AiTaskPollingSupport.maxPollingAttempts(properties, AiTaskTypes.VIDEO);
+        return Flux.range(0, maxAttempts)
                 .concatMap(attempt -> Mono.delay(pollingInterval).then(context.isCancelRequested()).flatMap(cancelled -> {
                     if (Boolean.TRUE.equals(cancelled)) return Mono.error(new BusinessException(ErrorCode.BUSINESS_ERROR, SystemMessage.of("business.taskCanceled")));
                     return aiHttpClient.sendJsonRequest(context.channel(), "GET", TASK_PATH_PREFIX + providerTaskId, null)
                             .map(AiJsonUtils::responsePayload)
                             .flatMap(response -> {
                                 String status = AiTaskParameterReader.firstNonEmpty(response.getString("status")).toLowerCase(Locale.ROOT);
-                                return context.updateRunningProgress(Math.min(95, 10 + attempt)).then(Mono.defer(() -> {
+                                int progress = AiTaskPollingSupport.readProgress(response, Math.min(95, 10 + attempt));
+                                return context.updateRunningProgress(progress).then(Mono.defer(() -> {
                                     if ("completed".equals(status)) return Mono.just(response);
                                     if (PROCESSING_STATUSES.contains(status)) return Mono.empty();
                                     if ("failed".equals(status) || "cancelled".equals(status)) return Mono.error(AiErrorSupport.providerTaskFailure(response, "Evolink任务生成失败"));
@@ -206,6 +221,12 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
      * @return Mono<JSONObject> 已保存的图片媒体结果
      */
     private Mono<JSONObject> executeImageTask(AiTaskExecutionContext context) {
+        String existingProviderTaskId = context.existingProviderTaskId();
+        if (StringUtils.hasText(existingProviderTaskId)) {
+            log.info("Evolink图片任务恢复轮询: taskId={}, providerTaskId={}", context.task().getId(), existingProviderTaskId);
+            return pollTask(context, existingProviderTaskId)
+                    .flatMap(finished -> storeImageResult(context, existingProviderTaskId, finished));
+        }
         List<AiTaskDtos.AiTaskMediaReference> imageReferences = AiTaskParameterReader.safeReferences(context.request().references());
         // Gemini/Nano Banana 单次最多14张参考图，其余模型16张。
         int maximumImages = usesGeminiImageSemantics(context.model()) ? 14 : 16;
@@ -287,7 +308,8 @@ public class EvolinkProviderAdapter implements AiProviderAdapter {
                     if (!StringUtils.hasText(providerTaskId)) {
                         return Mono.error(new BusinessException(ErrorCode.THIRD_PARTY_CALL_ERROR, SystemMessage.of("business.evolinkReturnedNoTaskID")));
                     }
-                    return context.updateRunningProgress(10)
+                    return context.recordProviderTaskId(providerTaskId)
+                            .then(context.updateRunningProgress(10))
                             .then(pollTask(context, providerTaskId))
                             .flatMap(finished -> storeImageResult(context, providerTaskId, finished));
                 });

@@ -75,7 +75,7 @@ OAuth2 第三方登录（Google、linux.do）的启用状态与凭据从 `.env` 
 | 表 | 核心字段与用途 | 查询索引 |
 | --- | --- | --- |
 | `shared_works` | `share_code` 为公开标识；`user_id`、`team_id` 保存发布归属；`source_type`、`source_id` 只用于内部溯源；`snapshot_data` 保存公开字段白名单快照；`work_type` 区分图片、视频、画布；`request_id` 防重复投稿 | 已发布作品按 `published_at` 倒序的部分索引；空间、作者、创建时间索引；空间、状态、创建时间审核队列索引；空间、作者、请求标识唯一约束 |
-| `shared_work_media` | 分享内 `asset_id` 与 `share_code` 联合主键；`storage_id`、`object_key`、`file_bytes` 记录独立私有副本；`cleaned_at` 标记已交给异步删除队列 | 存储配置、对象键唯一约束 |
+| `shared_work_media` | 分享内 `asset_id` 与 `share_code` 联合主键；`storage_id`、`object_key`、`file_bytes` 记录独立私有副本；`cover_object_key`、`cover_mime_type` 记录视频副本封面，非视频或截帧失败时为空（企业版 V95，社区版 V98）；`cleaned_at` 标记已交给异步删除队列 | 存储配置、对象键唯一约束 |
 | `shared_work_reviews` | 记录操作人、前后状态、原因、操作时间，审核状态变更与记录写入在同一事务 | 分享标识、操作序号索引 |
 | `shared_work_copy_jobs` | 在上传前持久化目标媒体清单，复制全部完成后原子保存个人画布并标记完成，失败或进程中断后按清单回收 | 未完成任务更新时间部分索引 |
 | `fantastic_work_likes` | `target_key` 为首页内容标识（`official:精选内容ID` 或 `user:分享标识`），`user_id` 与内容组成联合主键，保证每人每内容仅一条点赞记录，取消点赞直接删除该行 | 内容标识、用户联合主键，按内容统计点赞总数 |
@@ -259,7 +259,7 @@ V53 新增 `episode_bodies_pricing`（`model_config_id` 主键、`credits`、`re
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `transaction_type` | `VARCHAR(30)` | 新增 `invitation_reward` 邀请奖励类型。 |
+| `transaction_type` | `VARCHAR(30)` | 新增 `invitation_reward` 邀请奖励类型；`task_requery_charge` 表示失败任务再次查询成功后补扣已退积分，同一任务最多一条。 |
 | `invited_user_id` | `BIGINT` | 邀请奖励关联的被邀请新用户 ID；通过部分唯一索引保证每名新用户最多产生一条邀请奖励流水。 |
 
 配置为 `0` 时仅保留 `users.invited_by_user_id` 邀请关系，不修改余额，也不创建零金额积分流水。
@@ -345,6 +345,7 @@ flowchart TB
 | `is_enabled` | `BOOLEAN` | 模型是否开启，默认 `true`，接口字段为 `enabled`。关闭后该模型不出现在用户的模型下拉选择中；默认模型不能关闭，必须先切换该类型的默认模型。关闭只影响模型目录，已进入队列的任务仍按原模型执行。 |
 | `display_name` | `VARCHAR(255)` | 模型展示名称，为空或与真实模型名相同时展示真实模型名，仅影响展示不影响调用。 |
 | `model_icon` | `VARCHAR(64)` | 模型展示图标标识，为空时按模型名或渠道自动匹配，仅影响展示不影响调用。 |
+| `description` | `VARCHAR(500)` | 模型说明，展示在生成页模型选择列表中，为空时不展示。 |
 | `is_custom_model` | `BOOLEAN` | 是否启用自定义模型调用，独立于渠道调用格式，仅图片/视频模型支持，默认 `false`。 |
 | `custom_model_config` | `JSONB` | 自定义模型配置，按图片能力（`text-to-image`、`image-to-image`）或视频模式（`text-to-video`、`image-to-video`、`reference-to-video`、`first-last-frame-to-video`）分组；每组含请求路径（以 `/` 开头，与渠道 Base URL 拼接，支持 `{{taskId}}` 占位符）、请求方法（`GET`/`POST`，默认 POST）、请求模型名称、请求示例 JSON 模板（支持 `{{prompt}}`、`{{model}}`、`{{references}}`、`{{videoReferences}}`、`{{audioReferences}}`、`{{size}}` 等占位符）、AI 构造请求体提示词（可选，配置后由 Agent 按提示词与本次参数生成请求体，替代模板拼接）、响应示例、结果路径（如 `data.image.url`）；视频模式额外含查询路径（支持 `{{taskId}}`）、查询方法、查询请求示例、AI 构造查询请求体提示词、查询响应示例、查询结果路径，用于异步任务轮询；图片分组同样支持这组查询字段，并另含 `asyncQuery` 布尔开关：为 `true` 时提交响应按结果路径取出任务 ID 后轮询查询接口（必须配置查询路径与查询结果路径，POST 查询必须配置查询请求示例或 AI 构造提示词），缺省为同步（残留查询字段原样保留但不生效）；视频沿用查询字段非空即异步的判定以兼容旧配置。轮询间隔统一使用 `AI_TASK_POLLING_INTERVAL_SECONDS` 配置，最多轮询 120 次。 每个启用的视频模式必须配置 `videoGenerationConstraints`：`minimumDurationSeconds`、`maximumDurationSeconds`（正整数秒）、`minimumImageCount`、`maximumImageCount`（非负整数，最小值不超过最大值）、`supportedAspectRatios`（至少一项：`16:9`、`9:16`、`1:1`、`4:3`、`3:4`、`21:9`、`auto`）；全能参考另需 `maximumVideoCount`、`maximumAudioCount`（非负整数），图片上限复用 `maximumImageCount`。文生视频图片范围固定为 0，首尾帧固定为 2，图生视频最少 1 张；全能参考至少允许一类素材且使用时至少提供一个素材，音频开关关闭时上限 0、开启时为正整数。有效最短时长取模式最短时长与计费最短时长的较大值，不能超过最长时长；缺失限制不自动补值。视频任务 `parameters.size` 使用比例字符串，自动比例为 `auto`。 |
 
@@ -375,6 +376,7 @@ flowchart TB
 | --- | --- | --- |
 | `model_config_id` | `VARCHAR(64)` | 创建任务使用的全站模型配置业务 ID，用于任务恢复时进入正确的模型队列。 |
 | `provider_request_sent` | `BOOLEAN` | 图片或视频生成请求是否已经发往供应商。发出后用户取消不退积分，默认 `false`。企业版 V86 / 社区版 V87。 |
+| `provider_task_id` | `VARCHAR(255)` | 供应商返回的异步任务 ID，用于后端重启后恢复轮询上游结果，默认空字符串。企业版 V112 / 社区版 V113。 |
 | `error_message_key` | `VARCHAR(180)` | 与语言无关的系统消息键，空值表示无系统提示。 |
 | `error_message_arguments` | `JSONB` | 消息插值参数数组；原始诊断保留在 `error_message` 中。 |
 
@@ -406,7 +408,7 @@ flowchart TB
 | `id` | `VARCHAR(64)` | 主 Agent 请求 ID，主键。 |
 | `user_id` | `BIGINT` | 请求所属用户 ID，关联 `users.id`。 |
 | `session_id` | `VARCHAR(64)` | 关联 Agent 会话 ID，关联 `agent_session.id`。 |
-| `entry_source` | `VARCHAR(20)` | 入口来源：`imagePage`、`videoPage`、`canvas`。 |
+| `entry_source` | `VARCHAR(20)` | 入口来源：`imagePage`、`videoPage`、`canvas`、`drama`。`drama` 是智能短剧工作台，与图片视频画布分开排队。 |
 | `request_data` | `JSONB` | 完整 `AgentChatRequest` 请求快照。 |
 | `status` | `VARCHAR(20)` | `queued`、`running`、`success`、`failed`、`canceled`、`interrupted`。 |
 | `plan_id` | `VARCHAR(64)` | 主 Agent 创建后的创作计划 ID，可为空。 |
@@ -423,7 +425,9 @@ flowchart TB
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `cover_url` | `TEXT` | 风格封面的公开访问地址；旧记录默认空字符串，用户侧使用中性默认封面展示。 |
+| `cover_url` | `TEXT` | 完整风格封面的对象存储地址，点击查看时按需签发临时访问地址。 |
+| `cover_thumbnail` | `BYTEA` | 单独保存后台生成的 WebP 缩略图，最大 256 KiB。 |
+| `thumbnail_version` | `VARCHAR(64)` | 缩略图内容的 SHA-256 摘要，用于浏览器缓存。 |
 | `category` | `VARCHAR(100)` | 运营维护的风格分类；旧记录默认空字符串，用户侧不生成分类筛选标签。 |
 
 ```sql
@@ -632,7 +636,7 @@ CREATE TABLE creation_agent_request (
     completed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT ck_creation_agent_request_entry_source CHECK (entry_source IN ('imagePage', 'videoPage', 'canvas')),
+    CONSTRAINT ck_creation_agent_request_entry_source CHECK (entry_source IN ('imagePage', 'videoPage', 'canvas', 'drama')),
     CONSTRAINT ck_creation_agent_request_status CHECK (status IN ('queued', 'running', 'success', 'failed', 'canceled', 'interrupted'))
 );
 
@@ -640,7 +644,7 @@ COMMENT ON TABLE creation_agent_request IS '统一主Agent请求队列持久化�
 COMMENT ON COLUMN creation_agent_request.id IS '主Agent请求ID';
 COMMENT ON COLUMN creation_agent_request.user_id IS '请求所属用户ID';
 COMMENT ON COLUMN creation_agent_request.session_id IS '关联Agent会话ID';
-COMMENT ON COLUMN creation_agent_request.entry_source IS '入口来源：imagePage、videoPage、canvas';
+COMMENT ON COLUMN creation_agent_request.entry_source IS '入口来源：imagePage、videoPage、canvas、drama';
 COMMENT ON COLUMN creation_agent_request.request_data IS '完整AgentChatRequest请求快照JSON';
 COMMENT ON COLUMN creation_agent_request.status IS '请求状态：queued排队、running运行、success成功、failed失败、canceled取消、interrupted重启中断';
 COMMENT ON COLUMN creation_agent_request.plan_id IS '主Agent创建后的创作计划ID';
@@ -661,6 +665,18 @@ CREATE INDEX idx_creation_agent_request_user_entry_created
 CREATE INDEX idx_creation_agent_request_session_created
     ON creation_agent_request(session_id, created_at DESC);
 ```
+
+### `drama_project` / `drama_stage_version` / `drama_client_request`
+
+智能短剧原型独立保存项目和阶段版本，不写入剧本或漫剧项目。对话和运行请求仍复用 `agent_session`、`creation_agent_request`。
+
+| 表 | 关键字段 | 说明 |
+| --- | --- | --- |
+| `drama_project` | `team_id`、`user_id`、`idea_text`、`story_text`、`text_model`、`session_id`、`current_stage`、`status`、`revision`、`active_request_id`、`duration_seconds`、`text_credits` | 当前用户和空间的单集项目。`revision` 用于确认和编辑，`text_credits` 是已发生的文本积分。 |
+| `drama_stage_version` | `stage`、`version_number`、`baseline_json`、`content_json`、`confirmation_status`、`freshness`、`source_request_id` | 某一阶段的一个版本。确认记录留在原版本上；上游改动后，下游最新版本的 `freshness` 为 `needs_update`。 |
+| `drama_client_request` | `client_request_id`、`operation`、`result_data` | 创建和确认的稳定请求号，重复提交返回同一结果。 |
+
+阶段取值：`plan`、`script`、`cast`、`storyboard`、`shot`、`audio`、`preview`。项目状态：`active`、`completed`。版本确认：`pending`、`confirmed`。新鲜度：`current`、`needs_update`。
 
 ### `api_logs`
 
@@ -800,6 +816,12 @@ CREATE INDEX idx_api_logs_status_code ON api_logs (status_code);
 
 `V38__Add_Storyboard_Text_Font_Family.sql` 为 `comic_drama_timeline_texts` 增加 `font_family`，使用固定字体目录标识；已有文字片段默认 `notoSansSc`，数据库约束限定七款随产品分发的免费字体。文字保存接口与分镜导出快照均保留该字段。
 
+`V117__Add_Comic_Drama_Agent_And_Pipeline.sql`（社区版 `V118__Add_Comic_Drama_Agent_And_Pipeline.sql`）为 `comic_drama_projects` 新增 `agent_session_id`，复用 `agent_session` 保存漫剧工作台 AI 制片助手的多轮会话；同时新增 `comic_drama_episode_pipelines` 表持久化单集一键出集流水线的执行策略（`review` 关键节点停顿 / `auto` 全自动直出）、当前阶段、配置与实时进度，支持刷新页面或重启后恢复查询。
+
+`V118__Add_Script_Agent_Session.sql`（社区版 `V119__Add_Script_Agent_Session.sql`）为 `script_projects` 新增 `agent_session_id`，复用 `agent_session`（`profile='script'`）持久化剧本创作工作台右侧 AI 剧本助手的多轮编剧对话记录。
+
+
+
 
 ## 13、V40 原文导入与人工校对
 
@@ -860,7 +882,7 @@ CREATE INDEX idx_api_logs_status_code ON api_logs (status_code);
 - 计费字数为所选范围内非空白 Unicode 码点数；任务创建与积分预扣在同一事务中完成，积分流水操作标识为任务标识。
 - 任务状态：`queued`、`running`、`retryable`、`completed`、`partial`、`failed`、`canceled`。可重试任务续跑不再扣费；主动取消保留已完成内容，仅按成功完成的初始批次分摊扣费，未成功批次退款向下取整；拆分批次全部叶子成功才算原批次成功，补分析不额外分摊；最终失败全额退款。任务状态接口以 `credits` 返回预扣积分、`refundedCredits` 返回已退积分。
 - `origin` 区分 AI 与人工条目；人工编辑、确认、合并、拆分后 `locked=TRUE`。重分析只更新未锁定 AI 条目；命中锁定条目时写入待审建议；`rejected` 条目保留以抑制重复生成。
-- 时间线：叙事顺序按 `narrative_offset`（首条证据起点）；故事时间按 `story_order`、`story_time_status`、`narrative_offset` 排序，时间不明的事件保持 `uncertain`。
+- 叙事顺序：事件等条目按 `narrative_offset`（首条证据起点）排序；时间不明的事件保持 `uncertain`。`V114__Drop_Story_Bible_Story_Order.sql`（社区版 `V115`）移除了未参与改编流程的 `story_order` 字段。
 
 ### V41 接口
 
@@ -1098,3 +1120,76 @@ V61 按空间、用户、原配置和对象键精确关联已有媒体及原文�
 新增单行表 `platform_payment_settings`（`id` 固定为 1）。后台入口为「支付配置」，支付宝和微信支付分成两个页签。接口为 `GET /api/v1/admin/payment/getPaymentSettings`、`POST /api/v1/admin/payment/updateAlipaySettings` 和 `POST /api/v1/admin/payment/updateWechatSettings`，仅平台空间的全局管理员可读写。服务端启动后读取该行，并每 5 秒刷新；保存后当前实例立即生效。这些配置不再通过环境变量或证书目录注入。
 
 支付宝保存应用标识、应用私钥、支付宝公钥、网关、异步通知地址和同步回跳地址。微信 Native 支付保存应用标识、商户号、商户 API 证书序列号、商户私钥 PEM、32 字节 APIv3 密钥、微信支付公钥 PEM、公钥 ID 和通知地址。应用私钥、商户私钥和 APIv3 密钥使用 `APP_SECRET_KEY` 加密；支付宝公钥和微信支付公钥按原文保存，但接口都不返回密钥正文，只返回是否已设置。保存时对应密钥留空表示不修改。启用某一渠道时，该渠道的必填项必须已经齐全。更换应用密钥后，已加密的密钥无法解密，需要重新填写。未启用微信支付时，后台不扫描微信待支付订单。
+
+## 平台导航菜单配置（企业版 V102、社区版 V103）
+
+| 表 | 关键字段及约束 |
+| --- | --- |
+| `platform_navigation_menu_configs` | `menu_key`（最长 64，主键，对应前端可配置导航工具键）、`enabled`（布尔值，默认 `TRUE`，控制是否展示）、`sort_order`（非负整数，按提交顺序从 0 递增）、`created_at`/`updated_at`；索引 `(sort_order, menu_key)` |
+
+导航菜单配置用于控制应用主界面桌面端左侧导航栏和移动端导航抽屉中普通菜单项的展示开关与排列顺序（`admin/system` 保持固定对管理员在底部显示，不纳入隐藏开关）。公开查询走 `GET /api/v1/platform/listNavigationMenuConfigs`，未登录及全部团队空间均可读取，服务端将已保存配置与默认菜单清单合并并按最终顺序返回；平台管理员保存走 `POST /api/v1/admin/platform/saveNavigationMenuConfigs`，必须覆盖全部可配置菜单项，数组顺序即展示顺序。
+
+保存时在事务内使用咨询锁 `pg_advisory_xact_lock(hashtext('platform-navigation-menu-configs'))` 串行化后整表重建，任何校验或写入失败整批回滚。团队作用域一律拒绝写入，仅平台空间的全局管理员可修改。
+
+## 平台导出视频配置（企业版 V103、社区版 V104）
+
+| 表 | 关键字段及约束 |
+| --- | --- |
+| `platform_video_export_settings` | 单行表，`id` 固定为 1；`enabled`（布尔值，默认 `TRUE`，控制漫剧创作视觉分镜板中是否显示「导出视频」按钮并允许合成下载）、`created_at`/`updated_at` |
+
+后台入口为「配置与用户偏好 · 导出视频」。公开读取走 `GET /api/v1/platform/getVideoExportSettings`，未登录及全部团队空间均可读取，无记录时默认返回 `enabled = true`；平台管理员保存走 `POST /api/v1/admin/platform/saveVideoExportSettings`，仅平台空间的全局管理员可修改。开启时漫剧创作视觉分镜板页面顶部展示「导出视频」按钮，支持后台合成视频并下载；关闭时页面隐藏该按钮，且服务端拒绝创建分镜导出任务与下载分镜导出视频。
+
+## 平台客户端下载链接配置（V105 / 社区版 V106）
+
+| 表 | 关键字段及约束 |
+| --- | --- |
+| `platform_client_download_settings` | 单行表，`id` 固定为 1；`mac_intel_url`（最长 1024，Mac 英特尔芯片下载链接）、`mac_apple_silicon_url`（最长 1024，Mac M 系列芯片下载链接）、`windows_url`（最长 1024，Windows 下载链接）、`created_at`/`updated_at` |
+
+后台入口为「配置与用户偏好 · 客户端下载」。公开读取走 `GET /api/v1/platform/getClientDownloadSettings`，未登录及全部团队空间均可读取；平台管理员保存走 `POST /api/v1/admin/platform/saveClientDownloadSettings`，仅平台空间的全局管理员可修改。侧边栏与登录页的下载按钮点击后弹出平台选择弹窗，展示 macOS（M 系列芯片 / Intel 芯片）与 Windows 下载入口。
+
+## AI 渠道模型分组映射（V106 / 社区版 V107）
+
+| 表 | 新增字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `platform_ai_channels` | `model_groups` | `JSONB` | 模型名到上游 `/v1/models` 返回 `groups` 分组标识列表的映射，默认 `{}` |
+| `user_ai_channels` | `model_groups` | `JSONB` | 模型名到上游 `/v1/models` 返回 `groups` 分组标识列表的映射，默认 `{}` |
+
+拉取渠道模型列表（`POST /api/v1/config/channel/refreshChannelModels`）时同步解析各模型的 `groups` 数组并随渠道保存。`nana` 官方中转站视频任务优先按模型所属 `groups` 路由协议：`doubao-gz` 走官转 Seedance 通道、`seedance-cheap` 走 `/v1/videos` JSON 通道；未命中专用协议时回退为 OpenAI 兼容视频协议兜底。
+
+## 平台模型调用成功率统计配置（V107 / 社区版 V108）
+
+| 表 | 关键字段及约束 |
+| --- | --- |
+| `platform_model_stats_settings` | 单行表，`id` 固定为 1；`success_rate_window_days`（整型，默认 `3`，范围 `1~365`，控制前端模型选择器展示最近多少天的调用成功率）、`created_at`/`updated_at` |
+
+后台入口为「配置与用户偏好 · 模型成功率设置」。平台管理员读取走 `GET /api/v1/admin/platform/getModelStatsSettings`，保存走 `POST /api/v1/admin/platform/saveModelStatsSettings`（仅平台空间的全局管理员可修改）。各模型的成功/失败调用计数按自然日存储在 Redis Hash（`novanova:ai:model:stats:daily:{yyyy-MM-dd}`，TTL 366 天），服务端按配置天数聚合后随 `GET /api/v1/ai/model/listModels` 和 `GET /api/v1/config/model/listModelConfigs` 返回。
+
+## 平台导航菜单外观扩展字段（V108 / 社区版 V109）
+
+| 表 | 新增字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `platform_navigation_menu_configs` | `display_name` | `VARCHAR(32)` | 自定义菜单显示名称，为空时沿用系统默认名称 |
+| `platform_navigation_menu_configs` | `icon_key` | `VARCHAR(64)` | 自定义菜单图标标识，为空时沿用系统默认图标 |
+| `platform_navigation_menu_configs` | `badge_text` | `VARCHAR(16)` | 右上角角标文案，为空时不显示角标 |
+| `platform_navigation_menu_configs` | `badge_color` | `VARCHAR(32)` | 右上角角标文字颜色（如十六进制色值），为空时沿用系统默认颜色 |
+
+## 系统公告图片支持（V109 / 社区版 V110）
+
+| 表 | 变更字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `system_notifications` | `title` | `VARCHAR(200) NOT NULL DEFAULT ''` | 放宽允许为空字符串以支持纯图片公告 |
+| `system_notifications` | `image_url` | `TEXT` | 公告图片地址，可与标题、正文任意组合，三者至少填写一项 |
+
+## 系统公告引导跳转与预选模型字段（V110 / 社区版 V111）
+
+| 表 | 新增字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `system_notifications` | `action_label` | `VARCHAR(32)` | 引导按钮文案，留空且配置了 `target_path` 时前端默认展示「去试一试」 |
+| `system_notifications` | `target_path` | `VARCHAR(255)` | 点击按钮或公告图片后跳转的站内路由路径（必须以 `/` 开头） |
+| `system_notifications` | `target_model` | `VARCHAR(255)` | 跳转后自动预选的模型标识（`channelId::modelName`） |
+
+## 漫剧镜头画面字幕开关（V119 / 社区版 V120）
+
+| 表 | 新增字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `comic_drama_shots` | `include_subtitles` | `BOOLEAN NOT NULL DEFAULT FALSE` | 是否生成画面字幕：勾选后合成最终视频提示词时要求画面呈现对应字幕 |

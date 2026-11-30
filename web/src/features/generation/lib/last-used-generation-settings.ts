@@ -14,6 +14,16 @@ export type VideoLastUsedSettings = {
     size: string;
     videoSeconds: string;
     videoWatermark: string;
+    /** 生成音频（"true" / "false"），只有能开关声音的模型才生效。 */
+    videoAudio: string;
+};
+
+export type DramaLastUsedSettings = {
+    imageModel: string;
+    imageQuality: string;
+    imageResolution: string;
+    videoModel: string;
+    videoResolution: string;
 };
 
 export const DEFAULT_IMAGE_LAST_USED_SETTINGS: ImageLastUsedSettings = {
@@ -29,6 +39,7 @@ export const DEFAULT_VIDEO_LAST_USED_SETTINGS: VideoLastUsedSettings = {
     size: "16:9",
     videoSeconds: "5",
     videoWatermark: "false",
+    videoAudio: "true",
 };
 
 const settingsStorage = localforage.createInstance({
@@ -38,6 +49,7 @@ const settingsStorage = localforage.createInstance({
 
 let imageSettingsWriteQueue = Promise.resolve();
 let videoSettingsWriteQueue = Promise.resolve();
+let dramaSettingsWriteQueue = Promise.resolve();
 
 export async function loadImageLastUsedSettings(): Promise<ImageLastUsedSettings> {
     const saved = await settingsStorage.getItem<Partial<ImageLastUsedSettings>>(teamStorageKey("image"));
@@ -63,4 +75,17 @@ export function saveVideoLastUsedSettings(settings: Partial<VideoLastUsedSetting
         await settingsStorage.setItem(teamStorageKey("video"), { ...current, ...settings });
     });
     return videoSettingsWriteQueue;
+}
+
+export async function loadDramaLastUsedSettings(): Promise<Partial<DramaLastUsedSettings>> {
+    const saved = await settingsStorage.getItem<Partial<DramaLastUsedSettings>>(teamStorageKey("drama"));
+    return saved ?? {};
+}
+
+export function saveDramaLastUsedSettings(settings: Partial<DramaLastUsedSettings>): Promise<void> {
+    dramaSettingsWriteQueue = dramaSettingsWriteQueue.catch(() => undefined).then(async () => {
+        const current = await loadDramaLastUsedSettings();
+        await settingsStorage.setItem(teamStorageKey("drama"), { ...current, ...settings });
+    });
+    return dramaSettingsWriteQueue;
 }
